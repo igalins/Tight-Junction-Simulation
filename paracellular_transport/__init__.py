@@ -36,7 +36,7 @@ from .engine import (
     steady_state_for_scenario,
     steady_state_gap,
     transepithelial_potential,
-    with_total_time_steps,
+    with_simulation_time,
 )
 from .models import Compartment, Junctions
 from .physics import (
@@ -92,7 +92,7 @@ __all__ = [
     "steady_state_for_scenario",
     "steady_state_gap",
     "transepithelial_potential",
-    "with_total_time_steps",
+    "with_simulation_time",
     "Compartment",
     "Junctions",
     "EMF",
