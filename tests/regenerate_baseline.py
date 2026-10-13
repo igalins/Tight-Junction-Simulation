@@ -7,23 +7,28 @@ compares against this file, so it needs refreshing to reflect the new,
 deliberately-changed numbers. Do not run this to "fix" a failing regression
 test without first confirming the change in output was intentional.
 
+The committed baseline was recorded by the pre-refactor fixed-step Euler loop
+(20 steps of 1e-4). Regenerating it now records the BDF solution at the same 20
+times instead. Flows are stored as ions per Euler step (flow rate x BASELINE_DT),
+the format test_engine.py expects.
+
 Usage:
     python tests/regenerate_baseline.py
 """
-import dataclasses
 from pathlib import Path
 
 import numpy as np
 
 from paracellular_transport.config import TAL_STATE1, TAL_STATE2_AVG, TAL_STATE2_PARALLEL
-from paracellular_transport.engine import run_scenario
+from paracellular_transport.engine import run_scenario, with_simulation_time
 
-TOTAL_TIME_STEPS = 20  # keep in sync with tests/test_engine.py's with_total_time_steps(..., 20) calls
+N_POINTS = 20  # keep in sync with tests/test_engine.py's short_run(..., 20) calls
+BASELINE_DT = 1e-4  # keep in sync with tests/test_engine.py's BASELINE_DT
 OUTPUT_PATH = Path(__file__).parent / "data" / "tal_regression_baseline.npz"
 
 
-def with_total_time_steps(scenario, total_time_steps):
-    return dataclasses.replace(scenario, settings=dataclasses.replace(scenario.settings, total_time_steps=total_time_steps))
+def baseline_run(scenario):
+    return run_scenario(with_simulation_time(scenario, t_end=(N_POINTS - 1) * BASELINE_DT, n_output_points=N_POINTS))
 
 
 def flatten(prefix, out, result, flow_key_by_pathway):
@@ -36,7 +41,7 @@ def flatten(prefix, out, result, flow_key_by_pathway):
         for junction, ions in junctions.items():
             jkey = junction.replace("->", "_to_")
             for ion, vals in ions.items():
-                out[f"{prefix}_{base_key}_{jkey}_{ion}"] = np.array(vals)
+                out[f"{prefix}_{base_key}_{jkey}_{ion}"] = np.array(vals) * BASELINE_DT
     for pathway_name, junctions in result.potential_history.items():
         base_key = flow_key_by_pathway[pathway_name].replace("flow", "pot")
         for junction, vals in junctions.items():
@@ -46,12 +51,9 @@ def flatten(prefix, out, result, flow_key_by_pathway):
 
 def main():
     out = {}
-    flatten("state1", out, run_scenario(with_total_time_steps(TAL_STATE1, TOTAL_TIME_STEPS)), {'10b': 'flow10b'})
-    flatten(
-        "state2_parallel", out, run_scenario(with_total_time_steps(TAL_STATE2_PARALLEL, TOTAL_TIME_STEPS)),
-        {'10b': 'flow10b', '16_19': 'flow1619'},
-    )
-    flatten("state2_avg", out, run_scenario(with_total_time_steps(TAL_STATE2_AVG, TOTAL_TIME_STEPS)), {'avg': 'flow10b'})
+    flatten("state1", out, baseline_run(TAL_STATE1), {'10b': 'flow10b'})
+    flatten("state2_parallel", out, baseline_run(TAL_STATE2_PARALLEL), {'10b': 'flow10b', '16_19': 'flow1619'})
+    flatten("state2_avg", out, baseline_run(TAL_STATE2_AVG), {'avg': 'flow10b'})
 
     np.savez(OUTPUT_PATH, **out)
     print(f"Saved {len(out)} arrays to {OUTPUT_PATH}")
