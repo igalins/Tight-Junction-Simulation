@@ -1,14 +1,22 @@
 """Segment-agnostic simulation engine.
 
 Builds live ``Compartment``/``Junctions`` objects from a ``config.Scenario``,
-runs the timestep loop, and records history. Nothing here is specific to any
-nephron segment — a future segment (e.g. Proximal Tubule) is added purely by
-defining a new ``Scenario`` in ``config.py``; this loop does not change.
+integrates the model's ODE system over time, solves for its steady state, and
+records history. Nothing here is specific to any nephron segment — a future
+segment (e.g. Proximal Tubule) is added purely by defining a new ``Scenario``
+in ``config.py``; the engine does not change.
+
+The model is one ODE system, ``dc/dt = rate(c)``, with one equation per ion in
+every non-fixed compartment. ``_rates`` evaluates its right-hand side, and every
+solver here (time integration, root-finding, the stability check) uses that one
+implementation via ``_rate_function``.
 """
 import dataclasses
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
+from scipy.integrate import solve_ivp
 from scipy.optimize import root
 
 from .config import PHYSICAL_CONSTANTS, PhysicalConstants, Scenario, SimulationSettings
@@ -21,9 +29,10 @@ class SimulationResult:
     """Recorded output of a ``run_simulation`` call.
 
     Attributes:
-        time_axis: Simulation time at each recorded step (s).
+        time_axis: Simulation time at each recorded output point (arbitrary units).
         concentration_history: compartment name -> ion -> list of concentrations over time.
-        flow_history: pathway name -> junction key ("A->B") -> ion -> list of ion-count changes over time.
+        flow_history: pathway name -> junction key ("A->B") -> ion -> list of
+            ions transported per unit time (positive = apical to basolateral).
         potential_history: pathway name -> junction key -> list of membrane potentials (mV) over time.
     """
     time_axis: list = field(default_factory=list)
@@ -48,13 +57,29 @@ class SteadyStateResult:
             this when it isn't exactly 0.
         max_abs_rate: max(abs(rate)) across every non-fixed compartment/ion --
             a single at-a-glance convergence summary, in the same
-            concentration-per-second units as the compartments themselves.
+            concentration-per-time units as the compartments themselves.
+        eigenvalues: Eigenvalues of the ODE system's Jacobian at the solved
+            state. Each is one relaxation mode of the system.
+        stable: Whether every eigenvalue has a negative real part, i.e. the
+            system is pulled back to this state after a small disturbance.
+            Only a stable steady state is one the tissue can actually settle in.
+        slowest_time_constant: ``1 / min|Re(eigenvalue)|`` -- the time scale of
+            the slowest relaxation mode, which sets how long a simulation must
+            run to reach this state (roughly 15x this value to get within
+            1e-6 of it). ``inf`` if the state is not stable.
+        method: ``"root"`` if root-finding from the given concentrations
+            converged directly, ``"ode+root"`` if it failed and the
+            ODE-relaxation fallback was needed (see ``find_steady_state``).
     """
     concentrations: dict
     success: bool
     message: str
     rates: dict
     max_abs_rate: float
+    eigenvalues: np.ndarray
+    stable: bool
+    slowest_time_constant: float
+    method: str
 
 
 @dataclass
@@ -266,10 +291,9 @@ def _prepare_pathways(pathway_junctions, pathway_resistances):
     """Validate the pathway count/resistances once, and pre-extract everything the
     per-instant shared-voltage combination needs.
 
-    Shared by ``run_simulation``'s loop (called once before it starts) and
-    ``find_steady_state`` (called once before its repeated root-finding
-    evaluations), so the count/resistance validation and the per-pathway
-    lookups it does aren't redone on every single step/evaluation.
+    Called once by ``run_simulation`` and ``find_steady_state`` before their
+    solvers start, so the count/resistance validation and the per-pathway
+    lookups aren't redone on every one of the solvers' many rate evaluations.
 
     Args:
         pathway_junctions: dict of pathway name -> list of ``Junctions`` (1 or 2 entries).
@@ -312,13 +336,10 @@ def _prepare_pathways(pathway_junctions, pathway_resistances):
     }
 
 
-def _step_deltas(compartments, pathway_junctions, prepared, R, T, F, ion_list, divalent, dt, avogadro):
-    """Compute this instant's per-compartment/ion concentration deltas (the change
-    over one timestep of duration ``dt``), plus each junction's membrane potential
-    and transported ion amount -- the physics shared by ``run_simulation``'s
-    per-timestep loop and ``find_steady_state``'s root-finding (which divides
-    these deltas by ``dt`` to get a rate; ``dt`` itself doesn't affect where the
-    steady state is, only how big a single simulated timestep would move towards it).
+def _rates(compartments, pathway_junctions, prepared, R, T, F, ion_list, divalent, avogadro):
+    """Evaluate the model's physics at the compartments' current concentrations:
+    the rate of change of every concentration (the right-hand side of the ODE
+    system), plus each junction's membrane potential and ion transport rate.
 
     Args:
         compartments: dict of compartment name -> ``Compartment``.
@@ -329,16 +350,17 @@ def _step_deltas(compartments, pathway_junctions, prepared, R, T, F, ion_list, d
         F: Faraday constant.
         ion_list: Ion keys to process, e.g. ('Na', 'Cl', 'Mg').
         divalent: Whether to use the Mg2+-extended potential equation.
-        dt: Timestep duration (s).
         avogadro: Avogadro constant.
 
     Returns:
-        A tuple ``(deltas, potentials, flows)``:
-            deltas: compartment name -> ion -> concentration change for this dt.
+        A tuple ``(rates, potentials, flows)``:
+            rates: compartment name -> ion -> d(concentration)/dt. Also filled
+                for fixed compartments; callers ignore those entries.
             potentials: pathway name -> junction key -> membrane potential (mV).
-            flows: pathway name -> junction key -> ion -> ion-count change for this instant.
+            flows: pathway name -> junction key -> ion -> ions transported per
+                unit time (positive = apical to basolateral).
     """
-    deltas = {name: {ion: 0.0 for ion in ion_list} for name in compartments}
+    rates = {name: {ion: 0.0 for ion in ion_list} for name in compartments}
     potentials = {name: {} for name in pathway_junctions}
     flows = {name: {} for name in pathway_junctions}
 
@@ -358,19 +380,78 @@ def _step_deltas(compartments, pathway_junctions, prepared, R, T, F, ion_list, d
             j1.voltage_clamp = U_k
             j2.voltage_clamp = U_k
 
-    # compute fluxes for every pathway and accumulate deltas
     for name, junctions in pathway_junctions.items():
         for j in junctions:
             key = f"{j.apical.name}->{j.basolateral.name}"
             membrane_pot = j.calculate_potentials(R, T, F, divalent=divalent)
             potentials[name][key] = -membrane_pot * 1000
-            changes = j.calculate_fluxes(R, T, F, ion_list, membrane_pot, dt)
-            flows[name][key] = changes
-            for ion, amount in changes.items():
-                deltas[j.apical.name][ion] -= amount / (avogadro * j.apical.volume)
-                deltas[j.basolateral.name][ion] += amount / (avogadro * j.basolateral.volume)
+            # calculate_fluxes returns the ion count moved during dt; with dt=1 that is ions per unit time.
+            transport = j.calculate_fluxes(R, T, F, ion_list, membrane_pot, dt=1.0)
+            flows[name][key] = transport
+            for ion, ions_per_time in transport.items():
+                rates[j.apical.name][ion] -= ions_per_time / (avogadro * j.apical.volume)
+                rates[j.basolateral.name][ion] += ions_per_time / (avogadro * j.basolateral.volume)
 
-    return deltas, potentials, flows
+    return rates, potentials, flows
+
+
+def _free_variables(compartments, fixed_compartments, ion_list):
+    """The ODE system's unknowns, in a fixed order: one (compartment, ion) pair per
+    ion in every non-fixed compartment."""
+    return [(name, ion) for name in compartments if name not in fixed_compartments for ion in ion_list]
+
+
+def _set_concentrations(compartments, free_vars, c):
+    """Write a concentration vector (ordered like ``free_vars``) into the live compartments."""
+    for (name, ion), value in zip(free_vars, c):
+        compartments[name].concentrations[ion] = value
+
+
+def _rate_function(compartments, pathway_junctions, prepared, free_vars, R, T, F, ion_list, divalent, avogadro):
+    """Build the model's ODE right-hand side as a plain vector function, ``rate(c) -> dc/dt``.
+
+    This is the single implementation of the physics that every solver uses: the
+    time integrator in ``run_simulation``, the root-finder and its ODE fallback in
+    ``find_steady_state``, and the Jacobian for the stability check. ``c`` and the
+    returned rates are ordered like ``free_vars``. Calling it writes ``c`` into the
+    live compartments.
+    """
+    def rate(c):
+        _set_concentrations(compartments, free_vars, c)
+        rates, _, _ = _rates(compartments, pathway_junctions, prepared, R, T, F, ion_list, divalent, avogadro)
+        return np.array([rates[name][ion] for name, ion in free_vars])
+
+    return rate
+
+
+def _jacobian(rate, c, rel_step=1e-7):
+    """Forward-difference Jacobian d(rate)/d(c) at ``c``, leaving the compartments at ``c``."""
+    f0 = rate(c)
+    jac = np.empty((len(c), len(c)))
+    for k in range(len(c)):
+        shifted = c.copy()
+        h = rel_step * c[k]
+        shifted[k] += h
+        jac[:, k] = (rate(shifted) - f0) / h
+    rate(c)
+    return jac
+
+
+def _relax_towards_steady_state(rate, c0, rtol, atol, relative_rate_tol=1e-6, t_max=1e7):
+    """Integrate the ODE system in time from ``c0`` until every concentration changes
+    by less than ``relative_rate_tol`` of itself per unit time, and return that state.
+
+    The fallback for when root-finding from ``c0`` fails (circuit simulators call this
+    pseudo-transient analysis): following the physical trajectory reliably reaches the
+    neighbourhood of a stable steady state, from where root-finding converges.
+    """
+    def settled(t, c):
+        return np.max(np.abs(rate(c)) / c) - relative_rate_tol
+
+    settled.terminal = True
+    settled.direction = -1
+    sol = solve_ivp(lambda t, c: rate(c), (0.0, t_max), c0, method="BDF", rtol=rtol, atol=atol, events=settled)
+    return sol.y[:, -1]
 
 
 def run_simulation(
@@ -383,26 +464,36 @@ def run_simulation(
     fixed_compartments=('A', 'D'),
     pathway_resistances=None,
 ) -> SimulationResult:
-    """Run the main paracellular-transport simulation loop.
+    """Integrate the paracellular-transport ODE system over time and record its history.
+
+    The ODE system ``dc/dt = rate(c)`` is solved with ``scipy.integrate.solve_ivp``
+    using BDF, an implicit adaptive method for stiff systems. It chooses its own
+    internal step sizes (small while concentrations change fast, large once they
+    settle) and keeps the error within ``settings.rtol``/``settings.atol``. Results
+    are recorded at ``settings.n_output_points`` evenly spaced times from 0 to
+    ``settings.t_end``.
 
     Supports 1 or 2 parallel pathways sharing the same compartments. With 2
-    pathways, their potentials are recombined into one shared voltage every
-    timestep via ``physics.shared_voltage`` and both pathways' junctions are
-    clamped to it, reflecting the physical constraint that two parallel
+    pathways, their potentials are recombined into one shared voltage at every
+    rate evaluation via ``physics.shared_voltage`` and both pathways' junctions
+    are clamped to it, reflecting the physical constraint that two parallel
     routes between the same two compartments must share one boundary
     voltage. With 1 pathway, no combination step happens (this also covers
     a single voltage-clamped pathway, since its junctions simply keep
-    returning their fixed clamp value every step).
+    returning their fixed clamp value).
 
     Args:
-        compartments: dict of compartment name -> ``Compartment``, e.g. from ``build_scenario``.
+        compartments: dict of compartment name -> ``Compartment``, e.g. from
+            ``build_scenario``. Mutated in place: every compartment ends up
+            holding its concentrations at ``t_end``.
         pathway_junctions: dict of pathway name -> list of ``Junctions`` (1 or 2 entries).
-        settings: Numeric simulation parameters (dt, total_time_steps, temperature).
+        settings: Numeric simulation parameters (t_end, n_output_points,
+            temperature, solver tolerances).
         constants: Physical constants (R, F, Avogadro).
         ion_list: Ions to simulate.
         divalent: Whether to use the Mg2+-extended potential equation.
-        fixed_compartments: Names of compartments excluded from concentration
-            updates (boundary reservoirs, e.g. the luminal and blood sides).
+        fixed_compartments: Names of compartments held constant (boundary
+            reservoirs, e.g. the luminal and blood sides).
         pathway_resistances: dict of pathway name -> resistance; required
             when ``pathway_junctions`` has exactly 2 entries.
 
@@ -414,9 +505,26 @@ def run_simulation(
             (with 2 entries) a resistance is missing for either pathway.
             ``shared_voltage`` is a pairwise combination and does not
             generalize past 2 pathways.
+        RuntimeError: If the ODE solver fails.
     """
     prepared = _prepare_pathways(pathway_junctions, pathway_resistances)
     R, F, T = constants.R, constants.F, settings.temperature
+    free_vars = _free_variables(compartments, fixed_compartments, ion_list)
+    rate = _rate_function(compartments, pathway_junctions, prepared, free_vars, R, T, F, ion_list, divalent, constants.Avogadro)
+
+    time_axis = np.linspace(0.0, settings.t_end, settings.n_output_points)
+    c0 = np.array([compartments[name].concentrations[ion] for name, ion in free_vars])
+
+    if free_vars and settings.t_end > 0:
+        sol = solve_ivp(
+            lambda t, c: rate(c), (0.0, settings.t_end), c0,
+            method="BDF", t_eval=time_axis, rtol=settings.rtol, atol=settings.atol,
+        )
+        if not sol.success:
+            raise RuntimeError(f"ODE integration failed: {sol.message}")
+        trajectory = sol.y.T
+    else:
+        trajectory = np.tile(c0, (len(time_axis), 1))
 
     flow_history = {
         name: {f"{j.apical.name}->{j.basolateral.name}": {ion: [] for ion in ion_list} for j in junctions}
@@ -427,36 +535,27 @@ def run_simulation(
         for name, junctions in pathway_junctions.items()
     }
     concentration_history = {name: {ion: [] for ion in ion_list} for name in compartments}
-    time_axis = []
 
-    for t in range(settings.total_time_steps):
-        time_axis.append(t * settings.dt)
-
-        # save compartment concentrations
+    # Potentials and flows aren't part of the ODE state, so they are recomputed
+    # from the solved concentrations at each recorded time.
+    for c in trajectory:
+        _set_concentrations(compartments, free_vars, c)
         for name, comp in compartments.items():
             for ion in ion_list:
                 concentration_history[name][ion].append(comp.concentrations[ion])
 
-        deltas, potentials, flows = _step_deltas(
-            compartments, pathway_junctions, prepared, R, T, F, ion_list, divalent, settings.dt, constants.Avogadro
-        )
+        _, potentials, flows = _rates(compartments, pathway_junctions, prepared, R, T, F, ion_list, divalent, constants.Avogadro)
 
         for name, junction_potentials in potentials.items():
             for key, val in junction_potentials.items():
                 potential_history[name][key].append(val)
         for name, junction_flows in flows.items():
-            for key, ion_amounts in junction_flows.items():
-                for ion, amount in ion_amounts.items():
-                    flow_history[name][key][ion].append(amount)
-
-        # update every compartment except the fixed boundary reservoirs
-        for name, comp in compartments.items():
-            if name not in fixed_compartments:
-                for ion in ion_list:
-                    comp.concentrations[ion] += deltas[name][ion]
+            for key, ion_rates in junction_flows.items():
+                for ion, ions_per_time in ion_rates.items():
+                    flow_history[name][key][ion].append(ions_per_time)
 
     return SimulationResult(
-        time_axis=time_axis,
+        time_axis=time_axis.tolist(),
         concentration_history=concentration_history,
         flow_history=flow_history,
         potential_history=potential_history,
@@ -487,23 +586,27 @@ def run_scenario(scenario: Scenario) -> SimulationResult:
     )
 
 
-def with_total_time_steps(scenario: Scenario, total_time_steps: int) -> Scenario:
-    """A copy of ``scenario`` with a different ``total_time_steps``.
+def with_simulation_time(scenario: Scenario, t_end: float, n_output_points: int | None = None) -> Scenario:
+    """A copy of ``scenario`` simulated up to a different ``t_end``.
 
     Useful for checking how far a run of a given length is from steady state
     (see ``steady_state_gap``) without hand-writing the nested
-    ``dataclasses.replace`` needed to reach ``settings.total_time_steps``
-    through two frozen dataclasses.
+    ``dataclasses.replace`` needed to reach ``settings`` through two frozen
+    dataclasses.
 
     Args:
         scenario: The scenario to copy.
-        total_time_steps: The new step count.
+        t_end: The new total simulated time.
+        n_output_points: The new number of recorded times; keeps the
+            scenario's own value if ``None``.
 
     Returns:
-        A new ``Scenario``, identical to ``scenario`` except for
-        ``settings.total_time_steps``.
+        A new ``Scenario``, identical to ``scenario`` except for its settings.
     """
-    return dataclasses.replace(scenario, settings=dataclasses.replace(scenario.settings, total_time_steps=total_time_steps))
+    settings = dataclasses.replace(scenario.settings, t_end=t_end)
+    if n_output_points is not None:
+        settings = dataclasses.replace(settings, n_output_points=n_output_points)
+    return dataclasses.replace(scenario, settings=settings)
 
 
 def find_steady_state(
@@ -518,22 +621,34 @@ def find_steady_state(
     method="hybr",
 ) -> SteadyStateResult:
     """Solve directly for the fixed point of the model (d(concentration)/dt = 0 for
-    every non-fixed compartment/ion), instead of forward-integrating
-    ``run_simulation`` for a large but arbitrary ``total_time_steps`` and hoping
-    it has gotten close enough.
+    every non-fixed compartment/ion), and check that it is stable.
 
-    Reuses the exact same per-instant physics as ``run_simulation``'s loop (via
-    ``_prepare_pathways``/``_step_deltas``), so the fixed point found here is
-    guaranteed to be a fixed point of the same model the timestep loop
-    simulates, not a separately-reimplemented approximation of it.
+    Three stages:
 
-    Solves in log-concentration space (the root-finder's actual free variables
-    are ``log(concentration)``, exponentiated back before every physics
-    evaluation) rather than concentration space directly: ``scipy.optimize.root``
-    is unconstrained and would otherwise be free to try negative trial
-    concentrations while searching, which ``nernst_equation`` rejects outright
-    (``ValueError`` for any non-positive concentration). Working in log-space
-    makes every trial value positive automatically, with no explicit bounds needed.
+    1. **Root-finding** (``scipy.optimize.root``) from the compartments' current
+       concentrations. This is the fast, precise primary method.
+    2. **ODE fallback**, only if root-finding fails: integrate the ODE system in
+       time until it has nearly settled, then root-find again from there (the
+       pseudo-transient analysis circuit simulators use). Following the physical
+       trajectory reliably reaches a stable steady state's neighbourhood even
+       when the initial guess is poor.
+    3. **Stability check**: the eigenvalues of the Jacobian at the solution.
+       Root-finding alone only guarantees *a* solution of rate = 0, which could
+       be one the system is pushed away from; all-negative eigenvalues confirm
+       it is an attractor the tissue would actually settle in.
+
+    Uses the same rate function as ``run_simulation`` (``_rate_function``), so the
+    fixed point found here is a fixed point of exactly the model that is
+    integrated over time, not a separately-reimplemented approximation of it.
+
+    Root-finding works in log-concentration space (the root-finder's free
+    variables are ``log(concentration)``, exponentiated back before every physics
+    evaluation): ``scipy.optimize.root`` is unconstrained and would otherwise be
+    free to try negative trial concentrations, which ``nernst_equation`` rejects
+    outright. Working in log-space keeps every trial value positive.
+
+    Warns (``RuntimeWarning``) if no converged solution was found, or if the
+    solution is not stable, so a bad steady state is never returned silently.
 
     Args:
         compartments: dict of compartment name -> ``Compartment``, e.g. from
@@ -541,9 +656,8 @@ def find_steady_state(
             holding its solved concentrations (or, if the solver fails to
             converge, its last-tried ones).
         pathway_junctions: dict of pathway name -> list of ``Junctions`` (1 or 2 entries).
-        settings: Numeric simulation parameters -- only ``temperature`` affects
-            the physics here; ``dt``/``total_time_steps`` don't affect where
-            the steady state is (see ``rates`` on ``SteadyStateResult``).
+        settings: Numeric simulation parameters -- ``temperature`` affects the
+            physics; ``rtol``/``atol`` are used by the ODE fallback.
         constants: Physical constants (R, F, Avogadro).
         ion_list: Ions to solve for.
         divalent: Whether to use the Mg2+-extended potential equation.
@@ -561,39 +675,50 @@ def find_steady_state(
     """
     prepared = _prepare_pathways(pathway_junctions, pathway_resistances)
     R, F, T = constants.R, constants.F, settings.temperature
+    free_vars = _free_variables(compartments, fixed_compartments, ion_list)
+    rate = _rate_function(compartments, pathway_junctions, prepared, free_vars, R, T, F, ion_list, divalent, constants.Avogadro)
+    c0 = np.array([compartments[name].concentrations[ion] for name, ion in free_vars])
 
-    free_vars = [
-        (name, ion)
-        for name in compartments
-        if name not in fixed_compartments
-        for ion in ion_list
-    ]
-    y0 = np.log([compartments[name].concentrations[ion] for name, ion in free_vars])
+    # scipy's default xtol (~1.5e-8) can stop with residual rates around 1e-6; 1e-12
+    # costs a few extra evaluations and brings them to ~1e-10 or below.
+    root_options = {"xtol": 1e-12} if method in ("hybr", "lm") else {}
 
-    def residuals(y):
-        for (name, ion), log_conc in zip(free_vars, y):
-            compartments[name].concentrations[ion] = np.exp(log_conc)
-        deltas, _, _ = _step_deltas(
-            compartments, pathway_junctions, prepared, R, T, F, ion_list, divalent, settings.dt, constants.Avogadro
-        )
-        return [deltas[name][ion] / settings.dt for name, ion in free_vars]
+    def root_find_from(c_start):
+        sol = root(lambda log_c: rate(np.exp(log_c)), np.log(c_start), method=method, options=root_options)
+        return sol, np.exp(sol.x)
 
-    sol = root(residuals, y0, method=method)
+    sol, c = root_find_from(c0)
+    used = "root"
+    if not sol.success:
+        sol, c = root_find_from(_relax_towards_steady_state(rate, c0, settings.rtol, settings.atol))
+        used = "ode+root"
 
-    # Leave every compartment holding the solved (or, on failure, last-tried) concentrations.
-    for (name, ion), log_conc in zip(free_vars, sol.x):
-        compartments[name].concentrations[ion] = np.exp(log_conc)
+    eigenvalues = np.linalg.eigvals(_jacobian(rate, c))
+    stable = bool(np.all(eigenvalues.real < 0))
+    slowest_time_constant = float(1.0 / np.min(np.abs(eigenvalues.real))) if stable else float("inf")
+
+    # rate(c) also leaves every compartment holding the solved (or, on failure, last-tried) concentrations.
+    residual = rate(c)
+
+    if not sol.success:
+        warnings.warn(f"find_steady_state did not converge ({sol.message}); returned concentrations are not a steady state.", RuntimeWarning)
+    elif not stable:
+        warnings.warn("find_steady_state found an UNSTABLE steady state (a Jacobian eigenvalue has a non-negative real part); the system would not settle there.", RuntimeWarning)
 
     rates = {}
-    for (name, ion), residual in zip(free_vars, sol.fun):
-        rates.setdefault(name, {})[ion] = float(residual)
+    for (name, ion), value in zip(free_vars, residual):
+        rates.setdefault(name, {})[ion] = float(value)
 
     return SteadyStateResult(
         concentrations={name: dict(comp.concentrations) for name, comp in compartments.items()},
         success=bool(sol.success),
         message=sol.message,
         rates=rates,
-        max_abs_rate=float(np.max(np.abs(sol.fun))) if len(sol.fun) else 0.0,
+        max_abs_rate=float(np.max(np.abs(residual))) if len(residual) else 0.0,
+        eigenvalues=eigenvalues,
+        stable=stable,
+        slowest_time_constant=slowest_time_constant,
+        method=used,
     )
 
 
@@ -626,22 +751,22 @@ def steady_state_for_scenario(scenario: Scenario, method="hybr") -> SteadyStateR
 def steady_state_gap(result: SimulationResult, steady: SteadyStateResult, fixed_compartments):
     """How far a forward ``run_simulation``/``run_scenario`` result's recorded
     trajectory is from a ``find_steady_state``/``steady_state_for_scenario``
-    solution, at every recorded timestep.
+    solution, at every recorded time.
 
     Since ``result`` already records every compartment's concentration at
-    every timestep, this answers "was ``total_time_steps`` enough?" for any
-    step count up to ``result``'s own length by simply indexing into the
-    returned lists (e.g. ``max_gap_over_time[total_time_steps - 1]``) --
-    without needing to re-run the simulation for each candidate step count.
-    To check a step count *beyond* what ``result`` already covers, run a
-    longer simulation first (e.g. via ``with_total_time_steps``).
+    every output time, this answers "was ``t_end`` long enough?" for any
+    simulation time up to ``result``'s own ``t_end`` by simply indexing into
+    the returned lists at the matching ``result.time_axis`` position --
+    without needing to re-run the simulation for each candidate time.
+    To check a time *beyond* what ``result`` already covers, run a longer
+    simulation first (e.g. via ``with_simulation_time``).
 
     Args:
         result: A ``SimulationResult``, e.g. from ``run_scenario``.
         steady: The corresponding ``SteadyStateResult`` for the same
-            scenario (``total_time_steps`` doesn't affect where the true
-            steady state is, so this can come from a ``find_steady_state``
-            call with any ``settings``).
+            scenario (``t_end`` doesn't affect where the true steady state
+            is, so this can come from a ``find_steady_state`` call with any
+            ``settings``).
         fixed_compartments: Names of compartments to exclude -- the boundary
             reservoirs, held constant, have no meaningful "distance to
             steady state" since they never change.
@@ -650,9 +775,9 @@ def steady_state_gap(result: SimulationResult, steady: SteadyStateResult, fixed_
         A tuple ``(gap_per_variable, max_gap_over_time)``:
             gap_per_variable: (compartment name, ion) -> list of relative
                 distances (``abs(value - steady_value) / steady_value``) at
-                each recorded timestep.
+                each recorded time.
             max_gap_over_time: list of the largest gap across every
-                compartment/ion, at each recorded timestep -- the single
+                compartment/ion, at each recorded time -- the single
                 worst-converged quantity at each point in time.
     """
     free_vars = [
@@ -675,14 +800,14 @@ def steady_state_gap(result: SimulationResult, steady: SteadyStateResult, fixed_
 
 
 def transepithelial_potential(potential_history_for_one_pathway):
-    """Sum one pathway's per-junction potentials into a transepithelial value at each timestep.
+    """Sum one pathway's per-junction potentials into a transepithelial value at each recorded time.
 
     Args:
         potential_history_for_one_pathway: dict of junction key -> list of
             potentials, e.g. ``result.potential_history['10b']``.
 
     Returns:
-        A list summing all junctions' potentials at each timestep. Works for
+        A list summing all junctions' potentials at each recorded time. Works for
         any chain length/order, not just a specific A->B->C->D layout.
     """
     return [sum(values) for values in zip(*potential_history_for_one_pathway.values())]
