@@ -27,14 +27,23 @@ PHYSICAL_CONSTANTS = PhysicalConstants()
 class SimulationSettings:
     """Numeric parameters governing how a simulation is run.
 
+    The ODE system is integrated with an adaptive stiff solver (BDF), which picks
+    its own internal step sizes; these settings only say how long to simulate,
+    where to record results, and how accurate the integration must be.
+
     Attributes:
-        dt: Timestep duration (s).
-        total_time_steps: Number of timesteps to simulate.
+        t_end: Total simulated time (arbitrary units, since permeabilities are relative).
+        n_output_points: Number of evenly spaced times, from 0 to ``t_end``
+            inclusive, at which results are recorded.
         temperature: Absolute temperature (K).
+        rtol: Relative error tolerance of the ODE solver.
+        atol: Absolute error tolerance of the ODE solver (concentration units).
     """
-    dt: float
-    total_time_steps: int
+    t_end: float
+    n_output_points: int
     temperature: float
+    rtol: float = 1e-8
+    atol: float = 1e-10
 
 
 @dataclass(frozen=True)
@@ -105,7 +114,7 @@ class Scenario:
         compartments: Initial compartment states, in chain order.
         pathways: One or two ``Pathway``s sharing the same compartments.
         fixed_compartments: Names of compartments held constant (not updated)
-            across timesteps — the boundary reservoirs.
+            over time — the boundary reservoirs.
         ion_list: Ions to simulate.
         divalent: Whether to use the Mg2+-extended potential equation.
     """
@@ -122,7 +131,10 @@ class Scenario:
 # Thick Ascending Limb (TAL) data
 # ============================================================================
 
-TAL_SETTINGS = SimulationSettings(dt=0.0001, total_time_steps=5_000_000, temperature=310)
+# t_end is ~15x the slowest relaxation time constant of any TAL scenario (~665 for
+# the 5-strand strand-order chains; see SteadyStateResult.slowest_time_constant),
+# which brings every scenario within ~1e-6 of its steady state.
+TAL_SETTINGS = SimulationSettings(t_end=10_000.0, n_output_points=10_001, temperature=310)
 
 # Currently uniform across all TAL compartments -- compartments could be given
 # different volumes independently, since each CompartmentSpec carries its own.
@@ -131,6 +143,7 @@ TAL_VOLUME = 8e-20
 # ---- Permeabilities ----
 # Cldn10b: PNa:PCl = 10:1; PMg:PCl = 3:1
 # Cldn16/19: PNa:PCl = 2.5:1; PMg:PCl = 8.5:1
+# TODO: change according to Dorothee values
 P_CL = 1.0  # baseline
 
 P_NA_10B = 10.0
@@ -217,7 +230,7 @@ def _tal_state2_parallel(n_strands=3) -> Scenario:
     names = _chain_compartment_names(n_strands)
     # Neither pathway is clamped here -- both must be free to compute their own
     # equilibrium potential from their own permeabilities. engine.run_simulation
-    # combines them into a shared voltage (resistance-weighted) fresh every timestep.
+    # combines them into a shared voltage (resistance-weighted) fresh at every rate evaluation.
     pathway_10b = Pathway(name="10b", junctions=_chain_junctions(n_strands, P_NA_10B, P_CL, P_MG_10B), resistance=R_10B)
     pathway_1619 = Pathway(name="16_19", junctions=_chain_junctions(n_strands, P_NA_1619, P_CL, P_MG_1619), resistance=R_1619)
     return Scenario(
