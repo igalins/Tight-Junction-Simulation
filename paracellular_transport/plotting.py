@@ -53,11 +53,11 @@ def plot_ion_dynamics(history, time_axis, save_path=None):
 
 
 def plot_flow_dynamics(flow_history, time_axis, title=None, save_path=None):
-    """Plot the net movement (flux * dt) of ions between junctions, for one pathway.
+    """Plot the transport rate of ions through each junction of one pathway.
 
     Args:
-        flow_history: dict of junction key -> ion -> list of ion-count
-            changes, e.g. ``result.flow_history['10b']``.
+        flow_history: dict of junction key -> ion -> list of ions transported
+            per unit time, e.g. ``result.flow_history['10b']``.
         time_axis: List of simulation times.
         title: Optional figure super-title.
         save_path: If given, save the figure to this path.
@@ -69,7 +69,7 @@ def plot_flow_dynamics(flow_history, time_axis, title=None, save_path=None):
 
     for j_name, ions in flow_history.items():
         ax_na.plot(time_axis, ions['Na'], label=f'Flow {j_name}')
-    ax_na.set_ylabel('Na+ Net Flow (arbitrary unit)')
+    ax_na.set_ylabel('Na+ Flow Rate (ions per unit time)')
     ax_na.set_title('Sodium Flow Rate Between Compartments')
     ax_na.axhline(0, color='black', lw=1, ls='--')
     ax_na.legend(loc='upper right', fontsize='small')
@@ -77,7 +77,7 @@ def plot_flow_dynamics(flow_history, time_axis, title=None, save_path=None):
 
     for j_name, ions in flow_history.items():
         ax_cl.plot(time_axis, ions['Cl'], label=f'Flow {j_name}')
-    ax_cl.set_ylabel('Cl- Net Flow (arbitrary unit)')
+    ax_cl.set_ylabel('Cl- Flow Rate (ions per unit time)')
     ax_cl.set_title('Chloride Flow Rate Between Compartments')
     ax_cl.axhline(0, color='black', lw=1, ls='--')
     ax_cl.legend(loc='upper right', fontsize='small')
@@ -87,7 +87,7 @@ def plot_flow_dynamics(flow_history, time_axis, title=None, save_path=None):
         if len(ions['Mg']) == 0:
             continue
         ax_mg.plot(time_axis, ions['Mg'], label=f'Flow {j_name}')
-    ax_mg.set_ylabel('Mg2+ Net Flow (arbitrary unit)')
+    ax_mg.set_ylabel('Mg2+ Flow Rate (ions per unit time)')
     ax_mg.set_xlabel('Time (a.u.)')
     ax_mg.set_title('Magnesium Flow Rate Between Compartments')
     ax_mg.axhline(0, color='black', lw=1, ls='--')
@@ -165,7 +165,7 @@ def plot_steady_state_convergence(time_axis, max_gap_over_time, title=None, save
 
     Args:
         time_axis: List of simulation times, e.g. ``result.time_axis``.
-        max_gap_over_time: List of the largest per-timestep relative gap
+        max_gap_over_time: List of the largest relative gap at each recorded time
             across every free compartment/ion, from ``engine.steady_state_gap``.
         title: Optional plot title.
         save_path: If given, save the figure to this path.
@@ -257,7 +257,7 @@ def plot_permeability_mixing_curve(mixing_curve, title=None, save_path=None):
 
 
 def total_flow(flow_history, ion):
-    """Sum one pathway's flux for one ion across all its junctions, at each timestep.
+    """Sum one pathway's flux for one ion across all its junctions, at each recorded time.
 
     Args:
         flow_history: dict of junction key -> ion -> list, e.g.
@@ -265,10 +265,10 @@ def total_flow(flow_history, ion):
         ion: Ion key, e.g. 'Mg'.
 
     Returns:
-        A list of the summed flux at each timestep.
+        A list of the summed flux at each recorded time.
     """
-    n_steps = len(next(iter(flow_history.values()))[ion])
-    return [sum(flow_history[j][ion][t] for j in flow_history) for t in range(n_steps)]
+    n_points = len(next(iter(flow_history.values()))[ion])
+    return [sum(flow_history[j][ion][t] for j in flow_history) for t in range(n_points)]
 
 
 def total_flow_all_pathways(result, ion):
@@ -279,7 +279,7 @@ def total_flow_all_pathways(result, ion):
         ion: Ion key, e.g. 'Mg'.
 
     Returns:
-        A list of the summed flux (across all pathways) at each timestep.
+        A list of the summed flux (across all pathways) at each recorded time.
     """
     per_pathway = [total_flow(flow_history, ion) for flow_history in result.flow_history.values()]
     return [sum(values) for values in zip(*per_pathway)]
@@ -315,7 +315,7 @@ def plot_total_flux_comparison(result_a, result_b, ion='Mg', label_a='Parallel (
     plt.plot(result_a.time_axis, flux_a, label=label_a)
     plt.plot(result_b.time_axis, flux_b, label=label_b, linestyle='--')
     plt.axhline(0, color='black', lw=1, ls='--')
-    plt.ylabel(f'Total {label} Flow (arbitrary unit)')
+    plt.ylabel(f'Total {label} Flow Rate (ions per unit time)')
     plt.xlabel('Time (a.u.)')
     plt.title(title or f'{label} Reabsorption: {label_a} vs {label_b}')
     plt.legend()
@@ -334,7 +334,7 @@ def plot_mg_comparison(result_parallel, result_avg, save_path=None):
 
 
 def terminal_flow(flow_history, ion):
-    """One pathway's flux for one ion through its terminal (last) junction only, at each timestep.
+    """One pathway's flux for one ion through its terminal (last) junction only, at each recorded time.
 
     Unlike ``total_flow``, this does not sum across a pathway's junctions: in a
     series chain the same ions pass through every junction in turn, so summing
@@ -351,7 +351,7 @@ def terminal_flow(flow_history, ion):
         ion: Ion key, e.g. 'Mg'.
 
     Returns:
-        A list of the terminal junction's flux at each timestep.
+        A list of the terminal junction's flux at each recorded time.
     """
     terminal_junction = list(flow_history)[-1]
     return flow_history[terminal_junction][ion]
@@ -369,7 +369,7 @@ def terminal_flow_all_pathways(result, ion):
         ion: Ion key, e.g. 'Mg'.
 
     Returns:
-        A list of the summed terminal flux (across all pathways) at each timestep.
+        A list of the summed terminal flux (across all pathways) at each recorded time.
     """
     per_pathway = [terminal_flow(flow_history, ion) for flow_history in result.flow_history.values()]
     return [sum(values) for values in zip(*per_pathway)]
@@ -407,7 +407,7 @@ def plot_terminal_flux_comparison(result_a, result_b, ion='Mg', label_a='A', lab
     plt.plot(result_a.time_axis, flux_a, label=label_a)
     plt.plot(result_b.time_axis, flux_b, label=label_b, linestyle='--')
     plt.axhline(0, color='black', lw=1, ls='--')
-    plt.ylabel(f'Terminal-Junction {label} Flow (arbitrary unit)')
+    plt.ylabel(f'Terminal-Junction {label} Flow Rate (ions per unit time)')
     plt.xlabel('Time (a.u.)')
     plt.title(title or f'{label} Terminal-Junction Flow: {label_a} vs {label_b}')
     plt.legend()
