@@ -375,6 +375,36 @@ def terminal_flow_all_pathways(result, ion):
     return [sum(values) for values in zip(*per_pathway)]
 
 
+def net_flow_into(result, compartment, ion):
+    """Net flow of one ion into one compartment, summed over every junction touching it, at each recorded time.
+
+    The network-safe counterpart of ``terminal_flow_all_pathways``: that one takes
+    each pathway's *last* junction, which is the junction into the basolateral
+    reservoir only for chains. In a strand network (e.g.
+    ``config.tal_state2_network``) a pathway's last junction can be a vertical
+    strand, and several junctions enter the reservoir. Here every junction counts
+    by topology instead: + when ``compartment`` is its basolateral side, - when it
+    is its apical side. For the basolateral reservoir this is the transepithelial
+    flow; for a tj compartment it is 0 at steady state.
+
+    Args:
+        result: An ``engine.SimulationResult``.
+        compartment: Compartment name, e.g. the basolateral reservoir.
+        ion: Ion key, e.g. 'Mg'.
+
+    Returns:
+        A list of the net inflow (ions per unit time) at each recorded time.
+    """
+    net = [0.0] * len(result.time_axis)
+    for junctions in result.flow_history.values():
+        for key, ions in junctions.items():
+            apical, basolateral = key.split('->')
+            sign = (basolateral == compartment) - (apical == compartment)
+            if sign:
+                net = [total + sign * value for total, value in zip(net, ions[ion])]
+    return net
+
+
 def plot_terminal_flux_comparison(result_a, result_b, ion='Mg', label_a='A', label_b='B', title=None, save_path=None):
     """Compare terminal-junction flux (summed across pathways only, not junctions) between two results.
 

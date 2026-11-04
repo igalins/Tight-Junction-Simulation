@@ -143,6 +143,83 @@ def calculate_flux(emf, p, z, apical_comp, basolateral_comp, ion_name):
         return emf * p * z * conc_basolateral
 
 
+def ion_valence(ion_name):
+    """Valence of an ion key: +1 for 'Na', -1 for 'Cl', and +2 for anything else
+    (the model's only other ion is Mg2+)."""
+    if ion_name == 'Na':
+        return 1
+    if ion_name == 'Cl':
+        return -1
+    return 2
+
+
+def _ghk_weight(x):
+    """``x / (1 - exp(-x))``, which tends to 1 as x -> 0, and its derivative.
+
+    Uses ``expm1`` to stay accurate for small x, and a Taylor series where even
+    that loses digits."""
+    x = np.asarray(x, dtype=float)
+    tiny = np.abs(x) < 1e-12
+    small = np.abs(x) < 1e-3
+    safe = np.where(tiny, 1.0, x)
+    one_minus_exp = -np.expm1(-safe)
+    weight = np.where(tiny, 1.0 + x / 2, safe / one_minus_exp)
+    derivative = np.where(small, 0.5 + x / 6, (one_minus_exp - safe * np.exp(-safe)) / one_minus_exp**2)
+    return weight, derivative
+
+
+def ghk_flux(p, z, conc_apical, conc_basolateral, membrane_pot, R, T, F):
+    """Goldman-Hodgkin-Katz (GHK) flux of one ion across a junction.
+
+    The flux equation the Goldman-family potentials belong to: an ion's GHK flux
+    is zero at its own Nernst potential, and at ``goldmann_equation`` /
+    ``divalent_membrane_potential`` the GHK fluxes of all ions together carry
+    exactly zero net charge. Used when ``Scenario.flux_model == 'ghk'``.
+
+    Scaled by RT/F, so that for a small driving force it reduces to the linear
+    law of ``calculate_flux``, with the mean of the two concentrations in place
+    of the donor-side one::
+
+        ghk_flux ~= p * z * (conc_apical + conc_basolateral) / 2 * (E_nernst - membrane_pot)
+
+    This keeps time and flow units comparable between the two flux models.
+
+    Works element-wise on numpy arrays as well as on plain numbers.
+
+    Args:
+        p: Permeability of this ion at the junction.
+        z: Ion valence.
+        conc_apical: Apical concentration.
+        conc_basolateral: Basolateral concentration.
+        membrane_pot: Voltage across the junction (volts), in the sign convention
+            of ``Junctions.calculate_potentials`` (its zero-flux value for one
+            ion is that ion's ``nernst_equation`` potential).
+        R: Gas constant.
+        T: Absolute temperature (K).
+        F: Faraday constant.
+
+    Returns:
+        The flux (sign indicates direction: positive = apical to basolateral).
+    """
+    x = -z * F * membrane_pot / (R * T)
+    weight, _ = _ghk_weight(x)
+    return (R * T / F) * p * weight * (conc_apical - conc_basolateral * np.exp(-x))
+
+
+def ghk_flux_derivative(p, z, conc_apical, conc_basolateral, membrane_pot, R, T, F):
+    """d(``ghk_flux``)/d(``membrane_pot``), same arguments as ``ghk_flux``.
+
+    ``-z`` times this, summed over ions, is a junction's slope conductance: how
+    much its net charge flux changes per volt. The engine uses it to solve for
+    the potentials at which no compartment gains net charge.
+    """
+    x = -z * F * membrane_pot / (R * T)
+    weight, weight_derivative = _ghk_weight(x)
+    decay = np.exp(-x)
+    # d(flux)/dx times dx/d(membrane_pot) = -zF/(RT); the RT/F prefactor cancels.
+    return -z * p * (weight_derivative * (conc_apical - conc_basolateral * decay) + weight * conc_basolateral * decay)
+
+
 def calculate_ion_change(flux, vol_liters, dt, avogadro=_AVOGADRO):
     """Convert a flux into the number of ions gained/lost over one timestep.
 
@@ -166,6 +243,12 @@ def shared_voltage(U1, U2, R1, R2):
     isoforms) with different resistances connect the same two compartments:
     physically, they must share one voltage at that boundary, found here as
     the terminal voltage of the equivalent Thevenin circuit.
+
+    This is the two-branch case of the nodal analysis ``engine.run_simulation``
+    uses for the whole compartment network (Millman's theorem,
+    ``(U1/R1 + U2/R2) / (1/R1 + 1/R2)``; see ``engine._prepare_network``) with
+    ``flux_model='linear'``. The engine no longer calls it directly;
+    ``engine.permeability_mixing_curve`` does.
 
     Args:
         U1: Potential computed independently for pathway 1.

@@ -74,7 +74,11 @@ class JunctionSpec:
         p_na: Na+ permeability.
         p_cl: Cl- permeability.
         p_mg: Mg2+ permeability.
-        voltage_clamp: Optional fixed potential (volts) for this junction.
+        voltage_clamp: Optional fixed potential (volts) for this junction. With
+            ``Scenario.flux_model='ghk'`` all junctions' clamps together fix the
+            transepithelial potential instead (see ``engine._prepare_network``).
+        resistance: Optional electrical resistance of this junction; overrides
+            its pathway's ``resistance`` (see ``engine._prepare_network``).
     """
     apical: str
     basolateral: str
@@ -82,6 +86,7 @@ class JunctionSpec:
     p_cl: float
     p_mg: float
     voltage_clamp: float | None = None
+    resistance: float | None = None
 
 
 @dataclass(frozen=True)
@@ -96,12 +101,18 @@ class Pathway:
     Attributes:
         name: Pathway label (e.g. '10b', '16_19', 'avg').
         junctions: The junctions making up this pathway's chain.
-        resistance: Required only when two pathways are combined via
-            ``physics.shared_voltage`` (see ``engine.run_simulation``).
+        resistance: Electrical resistance of each of this pathway's junctions
+            (unless a junction sets its own). Required whenever the compartment
+            network has loops, e.g. two parallel pathways or vertical strands
+            (see ``engine._prepare_network``); a single chain doesn't need one.
+            Not used with ``Scenario.flux_model='ghk'``.
     """
     name: str
     junctions: tuple[JunctionSpec, ...]
     resistance: float | None = None
+
+
+FLUX_MODELS = ('linear', 'ghk')
 
 
 @dataclass(frozen=True)
@@ -112,11 +123,22 @@ class Scenario:
         name: Human-readable scenario label.
         settings: Numeric simulation parameters.
         compartments: Initial compartment states, in chain order.
-        pathways: One or two ``Pathway``s sharing the same compartments.
+        pathways: ``Pathway``s sharing the same compartments; together their
+            junctions form one electrical network.
         fixed_compartments: Names of compartments held constant (not updated)
             over time — the boundary reservoirs.
         ion_list: Ions to simulate.
         divalent: Whether to use the Mg2+-extended potential equation.
+        flux_model: How ions move and how the potentials are found (one of
+            ``FLUX_MODELS``; see ``engine._prepare_network``):
+
+            * ``'linear'`` (default): the linear flux law
+              (``physics.calculate_flux``), with every junction an EMF plus a
+              fixed resistance in the network solve.
+            * ``'ghk'``: GHK fluxes (``physics.ghk_flux``), with the compartment
+              potentials chosen so that the ion fluxes carry no net charge into
+              any compartment. No resistances are used, and voltage clamps act
+              transepithelially.
     """
     name: str
     settings: SimulationSettings
@@ -125,6 +147,7 @@ class Scenario:
     fixed_compartments: tuple[str, ...] = ('A', 'D')
     ion_list: tuple[str, ...] = ('Na', 'Cl', 'Mg')
     divalent: bool = True
+    flux_model: str = 'linear'
 
 
 # ============================================================================
@@ -169,6 +192,11 @@ CLAUDIN_PROFILES = {
 R_10B = 14.0
 R_1619 = 19.0
 
+CLAUDIN_RESISTANCES = {
+    '10b': R_10B,
+    '16_19': R_1619,
+}
+
 # ---- Voltage clamp (State 1 only) ----
 V_CLAMP_STATE1 = -0.009  # V; represents the 5-13 mV lumen-positive potential, split evenly across the chain's junctions
 
@@ -185,16 +213,19 @@ def _chain_compartment_names(n_strands):
     return tuple(string.ascii_uppercase[:n_strands + 1])
 
 
+def _plasma_like_compartment(name):
+    """A compartment at the shared plasma-like concentrations used for every TAL
+    tj compartment and the basolateral reservoir."""
+    return CompartmentSpec(name, na_conc=145, cl_conc=105, volume=TAL_VOLUME, mg_conc=0.5)
+
+
 def _chain_compartments(n_strands, apical_na, apical_cl, apical_mg):
     """The apical reservoir at the given concentrations, followed by every remaining
     compartment (tj compartments + the basolateral reservoir) at the shared
     plasma-like concentrations used throughout the TAL scenarios."""
     names = _chain_compartment_names(n_strands)
     apical = CompartmentSpec(names[0], na_conc=apical_na, cl_conc=apical_cl, volume=TAL_VOLUME, mg_conc=apical_mg)
-    rest = tuple(
-        CompartmentSpec(name, na_conc=145, cl_conc=105, volume=TAL_VOLUME, mg_conc=0.5)
-        for name in names[1:]
-    )
+    rest = tuple(_plasma_like_compartment(name) for name in names[1:])
     return (apical,) + rest
 
 
@@ -288,6 +319,104 @@ def _tal_state2_strand_order(strand_order) -> Scenario:
     )
 
 
+def tal_state2_network(column_claudins, n_strands=3, lateral_coupling=1.0) -> Scenario:
+    """Late/cortical TAL (cTAL) tight junction as a strand *network*: horizontal
+    strands in series plus vertical strands between neighbouring columns.
+
+    Geometry (aligned grid; 3 strands, 2 columns shown)::
+
+               lumen (A)
+        ====================   strand 1
+        |   B1    |   B2   |   row 1
+        ====================   strand 2
+        |   C1    |   C2   |   row 2
+        ====================   strand 3
+               blood (D)
+
+    Each row of tj compartments lies between two consecutive horizontal strands, and
+    vertical strand segments ("|" between B1/B2, C1/C2) separate neighbouring columns
+    of a row. Every column is one claudin; its horizontal strand segments form one
+    ``Pathway`` (``f"col{c}_{claudin}"``) with that claudin's resistance. The
+    vertical segments form a ``'lateral'`` pathway. The lumen and blood reservoirs
+    are shared by all columns, so the compartment graph has loops and the engine's
+    nodal analysis is what makes its potentials consistent.
+
+    ``lateral_coupling`` (kappa) scales how leaky a vertical segment is: it gets
+    kappa times the mean permeability profile of the two columns it separates, and
+    their mean resistance divided by kappa. kappa = 1 makes a vertical segment as
+    permeable and conductive as a horizontal one (Tervonen et al. 2019 give every
+    strand segment one per-length resistance; with square compartments the segments
+    have equal length). kappa = 0 removes the vertical strands: each column is then a
+    separate junction sharing only the two reservoirs, like the mosaic of
+    Cldn10b-only and Cldn16/19 junctions in the TAL (Milatz et al. 2017).
+
+    With the default ``flux_model='linear'``, kappa -> inf does *not* merge each row
+    into one compartment (which would be ``TAL_STATE2_PARALLEL``). A junction's
+    resistance and its permeabilities are independent parameters there, so a very
+    permeable vertical strand still carries the loop current through its resistance
+    and settles into a Donnan-like equilibrium instead: every ion at the same Nernst
+    potential across it (~13 mV for the 10b | 16/19 ladder) rather than equal
+    concentrations on both sides. The vertical-strand results therefore also depend
+    on the lateral resistance relative to the column resistances, which is a
+    modelling choice, not a measured value.
+
+    With ``flux_model='ghk'`` the resistances are not used and that artefact is
+    gone. In this aligned grid every kappa, including 0, then gives the steady state
+    of ``TAL_STATE2_PARALLEL`` and ``TAL_STATE2_AVG``: both columns settle at the
+    same concentrations, so the vertical strands carry nothing. Vertical strands
+    can only matter where neighbouring compartments differ, e.g. in a staggered
+    geometry or with columns of different strand counts.
+
+    Args:
+        column_claudins: Claudin key per column, e.g. ``('10b', '16_19')``. Keys
+            index ``CLAUDIN_PROFILES`` and ``CLAUDIN_RESISTANCES``.
+        n_strands: Number of horizontal strands in series.
+        lateral_coupling: kappa, >= 0.
+
+    Returns:
+        The corresponding ``Scenario``.
+    """
+    if lateral_coupling < 0:
+        raise ValueError(f"lateral_coupling must be >= 0, got {lateral_coupling}")
+    names = _chain_compartment_names(n_strands)
+    lumen, rows, blood = names[0], names[1:-1], names[-1]
+
+    def tj_compartment(row, col):
+        return f"{row}{col + 1}"
+
+    compartments = (
+        (CompartmentSpec(lumen, na_conc=50, cl_conc=45, volume=TAL_VOLUME, mg_conc=0.2),)
+        + tuple(_plasma_like_compartment(tj_compartment(row, col)) for row in rows for col in range(len(column_claudins)))
+        + (_plasma_like_compartment(blood),)
+    )
+
+    pathways = []
+    for col, claudin in enumerate(column_claudins):
+        stack = (lumen,) + tuple(tj_compartment(row, col) for row in rows) + (blood,)
+        junctions = tuple(JunctionSpec(stack[i], stack[i + 1], *CLAUDIN_PROFILES[claudin]) for i in range(n_strands))
+        pathways.append(Pathway(name=f"col{col + 1}_{claudin}", junctions=junctions, resistance=CLAUDIN_RESISTANCES[claudin]))
+
+    lateral = []
+    if lateral_coupling > 0:
+        for col, (left, right) in enumerate(zip(column_claudins, column_claudins[1:])):
+            p_na, p_cl, p_mg = (lateral_coupling * (a + b) / 2 for a, b in zip(CLAUDIN_PROFILES[left], CLAUDIN_PROFILES[right]))
+            resistance = (CLAUDIN_RESISTANCES[left] + CLAUDIN_RESISTANCES[right]) / 2 / lateral_coupling
+            lateral.extend(
+                JunctionSpec(tj_compartment(row, col), tj_compartment(row, col + 1), p_na, p_cl, p_mg, resistance=resistance)
+                for row in rows
+            )
+    if lateral:
+        pathways.append(Pathway(name='lateral', junctions=tuple(lateral)))
+
+    return Scenario(
+        name=f"TAL State 2, strand network {' | '.join(column_claudins)}, {n_strands} strands, lateral coupling {lateral_coupling:g}",
+        settings=TAL_SETTINGS,
+        compartments=compartments,
+        pathways=tuple(pathways),
+        fixed_compartments=(lumen, blood),
+    )
+
+
 TAL_STATE1 = _tal_state1()
 TAL_STATE2_PARALLEL = _tal_state2_parallel()
 TAL_STATE2_AVG = _tal_state2_avg()
@@ -302,3 +431,8 @@ TAL_STATE2_AVG_5_STRANDS = _tal_state2_avg(n_strands=5)
 TAL_STATE2_ORDER_ALTERNATING = _tal_state2_strand_order(('10b', '16_19', '10b', '16_19', '10b'))
 TAL_STATE2_ORDER_10B_FIRST = _tal_state2_strand_order(('10b', '10b', '10b', '16_19', '16_19'))
 TAL_STATE2_ORDER_1619_FIRST = _tal_state2_strand_order(('16_19', '16_19', '10b', '10b', '10b'))
+
+# Cldn10b column next to a Cldn16/19 column: with vertical strands between them
+# (kappa = 1), and as two separate junctions sharing only lumen and blood (kappa = 0).
+TAL_STATE2_LADDER = tal_state2_network(('10b', '16_19'), lateral_coupling=1.0)
+TAL_STATE2_SEPARATE_JUNCTIONS = tal_state2_network(('10b', '16_19'), lateral_coupling=0.0)

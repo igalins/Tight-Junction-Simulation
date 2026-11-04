@@ -8,7 +8,7 @@ from scipy.optimize import OptimizeResult
 
 from paracellular_transport import engine
 from paracellular_transport.config import PHYSICAL_CONSTANTS, TAL_STATE1, TAL_STATE1_5_STRANDS, TAL_STATE2_AVG, TAL_STATE2_AVG_5_STRANDS, TAL_STATE2_ORDER_10B_FIRST, TAL_STATE2_ORDER_1619_FIRST, TAL_STATE2_ORDER_ALTERNATING, TAL_STATE2_PARALLEL, TAL_STATE2_PARALLEL_5_STRANDS, CompartmentSpec, JunctionSpec, Pathway, Scenario, SimulationSettings
-from paracellular_transport.engine import _free_variables, _prepare_pathways, _rate_function, build_scenario, find_steady_state, run_scenario, run_simulation, steady_state_for_scenario, steady_state_gap, transepithelial_potential, with_simulation_time
+from paracellular_transport.engine import _free_variables, _prepare_network, _rate_function, build_scenario, find_steady_state, run_scenario, run_simulation, steady_state_for_scenario, steady_state_gap, transepithelial_potential, with_simulation_time
 from paracellular_transport.models import Compartment, Junctions
 from paracellular_transport.physics import shared_voltage
 
@@ -85,7 +85,10 @@ class TestRunSimulationReachesSteadyState:
             assert final_rates == pytest.approx([final_rates[0]] * len(final_rates), rel=1e-6)
 
 
-class TestRunSimulationPathwayCountValidation:
+class TestRunSimulationNetworkValidation:
+    """Any number of pathways is allowed (they all join one compartment network),
+    but a network needs at least one junction, and resistances once it has loops."""
+
     def _minimal_pathway_junctions(self, n):
         a = Compartment('A', na_conc=100.0, cl_conc=100.0, volume=8e-20, mg_conc=0.5)
         b = Compartment('B', na_conc=100.0, cl_conc=100.0, volume=8e-20, mg_conc=0.5)
@@ -98,8 +101,8 @@ class TestRunSimulationPathwayCountValidation:
         with pytest.raises(ValueError):
             run_simulation({}, self._minimal_pathway_junctions(0), SimulationSettings(t_end=1e-4, n_output_points=1, temperature=310))
 
-    def test_raises_for_three_pathways(self):
-        with pytest.raises(ValueError):
+    def test_raises_for_three_parallel_pathways_without_resistances(self):
+        with pytest.raises(ValueError, match="resistance"):
             run_simulation({}, self._minimal_pathway_junctions(3), SimulationSettings(t_end=1e-4, n_output_points=1, temperature=310))
 
     def test_raises_when_a_resistance_is_missing_for_two_pathways(self):
@@ -112,8 +115,10 @@ class TestRunSimulationPathwayCountValidation:
 
 
 class TestSharedVoltageStep:
-    """Targets the two-pathway shared-voltage combination step, including the
-    reset-to-None-before-recompute detail that was previously a bug (see engine.py)."""
+    """Targets the two-pathway shared voltage. The engine now gets it from the nodal
+    analysis of the whole compartment network (engine._prepare_network); these tests
+    pin it to an independent ``physics.shared_voltage`` recomputation, which it must
+    reproduce exactly."""
 
     def _expected_potentials_mV(self, concentrations_at_t, pathways, resistances, constants, temperature):
         """Independently recompute, from a snapshot of concentrations, what the shared
@@ -155,10 +160,9 @@ class TestSharedVoltageStep:
                 assert result.potential_history[pathway_name][junction_key][0] == pytest.approx(expected_value)
 
     def test_shared_voltage_tracks_concentrations_at_every_step_not_just_the_first(self):
-        """Regression test for the 'stale clamp' bug: if voltage_clamp were not reset
-        to None before recomputing each step, the engine would keep replaying step 0's
-        shared voltage forever instead of tracking concentrations. Comparing against an
-        independent recomputation at EVERY step (not just step 0) catches that."""
+        """Regression test for the old 'stale clamp' bug, where the engine kept replaying
+        step 0's shared voltage instead of tracking concentrations. Comparing against an
+        independent recomputation at EVERY step (not just step 0) catches any such staleness."""
         n_steps = 6
         scenario = short_run(TAL_STATE2_PARALLEL, n_steps)
         result = run_scenario(scenario)
@@ -253,7 +257,7 @@ class TestConcentrationTrajectoryDependsOnVolume:
         pathway_junctions = {'only': [junction]}
         free_vars = _free_variables(compartments, fixed_compartments=(), ion_list=('Na',))
         rate = _rate_function(
-            compartments, pathway_junctions, _prepare_pathways(pathway_junctions, None), free_vars,
+            compartments, pathway_junctions, _prepare_network(pathway_junctions, None, ()), free_vars,
             PHYSICAL_CONSTANTS.R, 310, PHYSICAL_CONSTANTS.F, ('Na',), True, PHYSICAL_CONSTANTS.Avogadro,
         )
         rates = rate(np.array([200.0, 50.0]))
@@ -399,7 +403,7 @@ class TestFindSteadyState:
         assert result.concentrations['A'] == {'Na': apical_spec.na_conc, 'Cl': apical_spec.cl_conc, 'Mg': apical_spec.mg_conc}
 
     def test_raises_for_missing_pathway_resistances(self):
-        """_prepare_pathways' validation is shared with run_simulation -- same conditions must raise here too."""
+        """_prepare_network's validation is shared with run_simulation -- same conditions must raise here too."""
         compartments, pathway_junctions = build_scenario(TAL_STATE2_PARALLEL)
         with pytest.raises(ValueError):
             find_steady_state(

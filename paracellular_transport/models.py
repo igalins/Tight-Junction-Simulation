@@ -4,7 +4,9 @@ from .physics import (
     calculate_flux,
     calculate_ion_change,
     divalent_membrane_potential,
+    ghk_flux,
     goldmann_equation,
+    ion_valence,
     nernst_equation,
 )
 
@@ -48,20 +50,24 @@ class Junctions(object):
     'R'/right in the Goldman-family equations).
     """
 
-    def __init__(self, comp_apical: Compartment, comp_basolateral: Compartment, p_na, p_cl, p_mg, voltage_clamp: float = None):
+    def __init__(self, comp_apical: Compartment, comp_basolateral: Compartment, p_na, p_cl, p_mg, voltage_clamp: float = None, resistance: float = None):
         """Create a junction between two compartments.
 
         Args:
-            comp_apical: The apical-side ``Compartment``.
+            comp_apical: The apical-side ``Compartment``. For a lateral
+                (vertical-strand) junction between two compartments of the same
+                row, "apical" and "basolateral" just name its two sides and fix
+                the sign convention of its potential and flows.
             comp_basolateral: The basolateral-side ``Compartment``.
             p_na: Na+ permeability.
             p_cl: Cl- permeability.
             p_mg: Mg2+ permeability.
             voltage_clamp: If set, ``calculate_potentials`` returns this fixed
                 value instead of computing one from concentrations — used to
-                impose an externally-set (e.g. pump-driven) potential, or to
-                temporarily fix this junction's contribution to a
-                shared-voltage calculation (see ``engine.run_simulation``).
+                impose an externally-set (e.g. pump-driven) potential.
+            resistance: Electrical resistance of this junction in the compartment
+                network (see ``engine._prepare_network``). If ``None``, the
+                engine falls back to its pathway's resistance.
         """
         self.apical = comp_apical
         self.basolateral = comp_basolateral
@@ -69,6 +75,7 @@ class Junctions(object):
         self.permeabilities = {'Na': p_na, 'Cl': p_cl, 'Mg': p_mg}
 
         self.voltage_clamp = voltage_clamp
+        self.resistance = resistance
 
     def calculate_potentials(self, R, T, F, divalent=False):
         """Compute (or return the clamped) membrane potential across this junction.
@@ -117,7 +124,7 @@ class Junctions(object):
         back into each side's own concentration change is the caller's job
         (see ``engine.run_simulation``), since that requires both volumes.
 
-        Note the valence lookup assumes any ion that isn't 'Na' or 'Cl' is a
+        Note the valence lookup (``physics.ion_valence``) assumes any ion that isn't 'Na' or 'Cl' is a
         divalent cation (z=+2) — a known limitation if a future segment adds a
         second monovalent ion (e.g. K+) alongside Mg2+.
 
@@ -136,12 +143,7 @@ class Junctions(object):
 
         for ion in ion_list:
             p = self.permeabilities[ion]
-            if ion == 'Na':
-                z = 1
-            elif ion == 'Cl':
-                z = -1
-            else:
-                z = 2
+            z = ion_valence(ion)
 
             conc_apical = self.apical.concentrations[ion]
             conc_basolateral = self.basolateral.concentrations[ion]
@@ -156,4 +158,32 @@ class Junctions(object):
             donor_volume = self.apical.volume if flux > 0 else self.basolateral.volume
             ion_count_changes[ion] = calculate_ion_change(flux, donor_volume, dt)
 
+        return ion_count_changes
+
+    def calculate_ghk_fluxes(self, R, T, F, ion_list, membrane_pot, dt):
+        """GHK counterpart of ``calculate_fluxes``, used when ``Scenario.flux_model == 'ghk'``.
+
+        Each ion's flux is ``physics.ghk_flux`` at ``membrane_pot``. The GHK flux
+        depends on both sides' concentrations rather than on a donor side, so it
+        is converted into an ion count with the mean volume of the two
+        compartments. With equal volumes, as in every TAL scenario, that is the
+        same volume ``calculate_fluxes`` uses.
+
+        Args:
+            R: Gas constant.
+            T: Absolute temperature (K).
+            F: Faraday constant.
+            ion_list: Ion keys to process, e.g. ('Na', 'Cl', 'Mg').
+            membrane_pot: This junction's membrane potential (volts).
+            dt: Timestep duration (s).
+
+        Returns:
+            Dict mapping each ion to its count change for this timestep.
+        """
+        volume = (self.apical.volume + self.basolateral.volume) / 2
+        ion_count_changes = {}
+        for ion in ion_list:
+            flux = ghk_flux(self.permeabilities[ion], ion_valence(ion), self.apical.concentrations[ion],
+                            self.basolateral.concentrations[ion], membrane_pot, R, T, F)
+            ion_count_changes[ion] = calculate_ion_change(float(flux), volume, dt)
         return ion_count_changes

@@ -5,3 +5,5 @@ __pycache__/
 .pytest_cache/
 CLAUDE.md
 CHANGELOG.md
+CODE_DOCUMENTATION.md
+.claude/
