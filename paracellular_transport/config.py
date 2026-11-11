@@ -154,41 +154,32 @@ class Scenario:
 # Thick Ascending Limb (TAL) data
 # ============================================================================
 
-# t_end is ~15x the slowest relaxation time constant of any TAL scenario (~665 for
-# the 5-strand strand-order chains; see SteadyStateResult.slowest_time_constant),
-# which brings every scenario within ~1e-6 of its steady state.
-TAL_SETTINGS = SimulationSettings(t_end=10_000.0, n_output_points=10_001, temperature=310)
+# t_end is ~15x the slowest relaxation time constant of any TAL scenario (~94 for
+# the 5-strand strand-order chains under 'linear'; see
+# SteadyStateResult.slowest_time_constant), which brings every scenario within
+# ~1e-6 of its steady state.
+TAL_SETTINGS = SimulationSettings(t_end=1_500.0, n_output_points=1_501, temperature=310)
 
 # Currently uniform across all TAL compartments -- compartments could be given
 # different volumes independently, since each CompartmentSpec carries its own.
 TAL_VOLUME = 8e-20
 
 # ---- Permeabilities ----
-# Cldn10b: PNa:PCl = 10:1; PMg:PCl = 3:1
-# Cldn16/19: PNa:PCl = 2.5:1; PMg:PCl = 8.5:1
-# TODO: change according to Dorothee values
-P_CL = 1.0  # baseline
-
-P_NA_10B = 10.0
-P_MG_10B = 3.0
-
-P_NA_1619 = 2.5
-P_MG_1619 = 8.5
-
-# Not divided by 2: the averaged-claudin pathway is compared against
-# Cldn10b + Cldn16/19 combined, i.e. 2x a single averaged claudin.
-P_NA_AVG = P_NA_10B + P_NA_1619
-P_MG_AVG = P_MG_10B + P_MG_1619
-P_CL_AVG = P_CL * 2
-
-# Per-strand permeability profiles (p_na, p_cl, p_mg), for chains whose strands
-# are not all the same claudin -- see ``_tal_state2_strand_order``.
+# Permeability profile (p_na, p_cl, p_mg) of each claudin: measured paracellular
+# permeabilities in 10^-6 cm/s (D. Guenzel, unpublished, received 2026-11), from
+# the experiment that measured PCl, PNa and PMg together. It was run without
+# HCO3-, so Cl- was the only anion, as in this model. Only ratios matter to the
+# model, so the values are used as they are; Cldn19's PCl = 1 is the reference.
+# Cldn19's PNa and PMg are probably overestimated: its cells also express a
+# little endogenous Cldn16.
 CLAUDIN_PROFILES = {
-    '10b': (P_NA_10B, P_CL, P_MG_10B),
-    '16_19': (P_NA_1619, P_CL, P_MG_1619),
+    '10b': (67.0, 6.6, 20.7),
+    '16_19': (17.0, 7.8, 44.6),
+    '19': (2.9, 1.0, 3.0),
 }
 
-# ---- Resistances for kidney tubule, DOI: 10.1016/j.kint.2017.08.029 ----
+# ---- Resistances for kidney tubule, DOI: 10.1016/j.kint.2017.08.029 (Fig. 4a) ----
+# Only used by flux_model='linear'. None measured for Cldn19.
 R_10B = 14.0
 R_1619 = 19.0
 
@@ -238,14 +229,26 @@ def _chain_junctions(n_strands, p_na, p_cl, p_mg, voltage_clamp=None):
     )
 
 
-def _tal_state1(n_strands=3) -> Scenario:
+def _averaged_profile(profiles):
+    """Cldn10b and Cldn16/19 as one averaged claudin, as (p_na, p_cl, p_mg).
+
+    Summed, not averaged: the averaged-claudin pathway is compared against
+    Cldn10b + Cldn16/19 combined, i.e. 2x a single averaged claudin.
+    """
+    return tuple(a + b for a, b in zip(profiles['10b'], profiles['16_19']))
+
+
+# Every TAL builder takes ``profiles``, a dict like ``CLAUDIN_PROFILES`` (its
+# default), so the same scenarios can be built with other permeabilities.
+
+def _tal_state1(n_strands=3, profiles=CLAUDIN_PROFILES) -> Scenario:
     """Early/medullary TAL (mTAL): high luminal concentrations, voltage-clamped, Cldn10b only."""
     compartments = _chain_compartments(n_strands, apical_na=250, apical_cl=233, apical_mg=2.0)
     names = _chain_compartment_names(n_strands)
     # Voltage clamp of 9 mV on the whole chain, split evenly across its junctions
     # (active transcellular pump contribution).
     clamp = V_CLAMP_STATE1 / n_strands
-    pathway = Pathway(name="10b", junctions=_chain_junctions(n_strands, P_NA_10B, P_CL, P_MG_10B, voltage_clamp=clamp))
+    pathway = Pathway(name="10b", junctions=_chain_junctions(n_strands, *profiles['10b'], voltage_clamp=clamp))
     return Scenario(
         name=f"TAL State 1 (mTAL), {n_strands} strands",
         settings=TAL_SETTINGS,
@@ -255,15 +258,15 @@ def _tal_state1(n_strands=3) -> Scenario:
     )
 
 
-def _tal_state2_parallel(n_strands=3) -> Scenario:
+def _tal_state2_parallel(n_strands=3, profiles=CLAUDIN_PROFILES) -> Scenario:
     """Late/cortical TAL (cTAL): dilute luminal concentrations, no clamp, Cldn10b + Cldn16/19 in parallel."""
     compartments = _chain_compartments(n_strands, apical_na=50, apical_cl=45, apical_mg=0.2)
     names = _chain_compartment_names(n_strands)
     # Neither pathway is clamped here -- both must be free to compute their own
     # equilibrium potential from their own permeabilities. engine.run_simulation
     # combines them into a shared voltage (resistance-weighted) fresh at every rate evaluation.
-    pathway_10b = Pathway(name="10b", junctions=_chain_junctions(n_strands, P_NA_10B, P_CL, P_MG_10B), resistance=R_10B)
-    pathway_1619 = Pathway(name="16_19", junctions=_chain_junctions(n_strands, P_NA_1619, P_CL, P_MG_1619), resistance=R_1619)
+    pathway_10b = Pathway(name="10b", junctions=_chain_junctions(n_strands, *profiles['10b']), resistance=R_10B)
+    pathway_1619 = Pathway(name="16_19", junctions=_chain_junctions(n_strands, *profiles['16_19']), resistance=R_1619)
     return Scenario(
         name=f"TAL State 2, parallel claudins (cTAL), {n_strands} strands",
         settings=TAL_SETTINGS,
@@ -273,11 +276,11 @@ def _tal_state2_parallel(n_strands=3) -> Scenario:
     )
 
 
-def _tal_state2_avg(n_strands=3) -> Scenario:
+def _tal_state2_avg(n_strands=3, profiles=CLAUDIN_PROFILES) -> Scenario:
     """Late/cortical TAL (cTAL), single averaged claudin (double permeability) for comparison against parallel mode."""
     compartments = _chain_compartments(n_strands, apical_na=50, apical_cl=45, apical_mg=0.2)
     names = _chain_compartment_names(n_strands)
-    pathway = Pathway(name="avg", junctions=_chain_junctions(n_strands, P_NA_AVG, P_CL_AVG, P_MG_AVG))
+    pathway = Pathway(name="avg", junctions=_chain_junctions(n_strands, *_averaged_profile(profiles)))
     return Scenario(
         name=f"TAL State 2, averaged claudin (cTAL), {n_strands} strands",
         settings=TAL_SETTINGS,
@@ -287,9 +290,9 @@ def _tal_state2_avg(n_strands=3) -> Scenario:
     )
 
 
-def _tal_state2_strand_order(strand_order) -> Scenario:
-    """Late/cortical TAL (cTAL) chain whose strands are individually Cldn10b or
-    Cldn16/19, named apical-to-basolateral (lumen first).
+def _tal_state2_strand_order(strand_order, profiles=CLAUDIN_PROFILES) -> Scenario:
+    """Late/cortical TAL (cTAL) chain whose strands are individually Cldn10b,
+    Cldn16/19 or another claudin, named apical-to-basolateral (lumen first).
 
     One pathway, not two: every strand position carries a single claudin, so
     there is no second parallel route to combine into a shared voltage. Compare
@@ -298,7 +301,8 @@ def _tal_state2_strand_order(strand_order) -> Scenario:
 
     Args:
         strand_order: Claudin key per strand, apical to basolateral, e.g.
-            ``('10b', '16_19', '10b')``. Keys index ``CLAUDIN_PROFILES``.
+            ``('10b', '16_19', '10b')``. Keys index ``profiles``.
+        profiles: Permeability profile per claudin key (default ``CLAUDIN_PROFILES``).
 
     Returns:
         The corresponding ``Scenario``.
@@ -307,7 +311,7 @@ def _tal_state2_strand_order(strand_order) -> Scenario:
     compartments = _chain_compartments(n_strands, apical_na=50, apical_cl=45, apical_mg=0.2)
     names = _chain_compartment_names(n_strands)
     junctions = tuple(
-        JunctionSpec(names[i], names[i + 1], *CLAUDIN_PROFILES[claudin])
+        JunctionSpec(names[i], names[i + 1], *profiles[claudin])
         for i, claudin in enumerate(strand_order)
     )
     return Scenario(
@@ -319,7 +323,7 @@ def _tal_state2_strand_order(strand_order) -> Scenario:
     )
 
 
-def tal_state2_network(column_claudins, n_strands=3, lateral_coupling=1.0) -> Scenario:
+def tal_state2_network(column_claudins, n_strands=3, lateral_coupling=1.0, profiles=CLAUDIN_PROFILES) -> Scenario:
     """Late/cortical TAL (cTAL) tight junction as a strand *network*: horizontal
     strands in series plus vertical strands between neighbouring columns.
 
@@ -355,10 +359,9 @@ def tal_state2_network(column_claudins, n_strands=3, lateral_coupling=1.0) -> Sc
     resistance and its permeabilities are independent parameters there, so a very
     permeable vertical strand still carries the loop current through its resistance
     and settles into a Donnan-like equilibrium instead: every ion at the same Nernst
-    potential across it (~13 mV for the 10b | 16/19 ladder) rather than equal
-    concentrations on both sides. The vertical-strand results therefore also depend
-    on the lateral resistance relative to the column resistances, which is a
-    modelling choice, not a measured value.
+    potential across it rather than equal concentrations on both sides. The
+    vertical-strand results therefore also depend on the lateral resistance relative
+    to the column resistances, which is a modelling choice, not a measured value.
 
     With ``flux_model='ghk'`` the resistances are not used and that artefact is
     gone. In this aligned grid every kappa, including 0, then gives the steady state
@@ -369,9 +372,12 @@ def tal_state2_network(column_claudins, n_strands=3, lateral_coupling=1.0) -> Sc
 
     Args:
         column_claudins: Claudin key per column, e.g. ``('10b', '16_19')``. Keys
-            index ``CLAUDIN_PROFILES`` and ``CLAUDIN_RESISTANCES``.
+            index ``profiles`` and ``CLAUDIN_RESISTANCES``. A claudin without a
+            resistance there (e.g. ``'19'``) gets none, so with loops it needs
+            ``flux_model='ghk'``.
         n_strands: Number of horizontal strands in series.
         lateral_coupling: kappa, >= 0.
+        profiles: Permeability profile per claudin key (default ``CLAUDIN_PROFILES``).
 
     Returns:
         The corresponding ``Scenario``.
@@ -393,14 +399,15 @@ def tal_state2_network(column_claudins, n_strands=3, lateral_coupling=1.0) -> Sc
     pathways = []
     for col, claudin in enumerate(column_claudins):
         stack = (lumen,) + tuple(tj_compartment(row, col) for row in rows) + (blood,)
-        junctions = tuple(JunctionSpec(stack[i], stack[i + 1], *CLAUDIN_PROFILES[claudin]) for i in range(n_strands))
-        pathways.append(Pathway(name=f"col{col + 1}_{claudin}", junctions=junctions, resistance=CLAUDIN_RESISTANCES[claudin]))
+        junctions = tuple(JunctionSpec(stack[i], stack[i + 1], *profiles[claudin]) for i in range(n_strands))
+        pathways.append(Pathway(name=f"col{col + 1}_{claudin}", junctions=junctions, resistance=CLAUDIN_RESISTANCES.get(claudin)))
 
     lateral = []
     if lateral_coupling > 0:
         for col, (left, right) in enumerate(zip(column_claudins, column_claudins[1:])):
-            p_na, p_cl, p_mg = (lateral_coupling * (a + b) / 2 for a, b in zip(CLAUDIN_PROFILES[left], CLAUDIN_PROFILES[right]))
-            resistance = (CLAUDIN_RESISTANCES[left] + CLAUDIN_RESISTANCES[right]) / 2 / lateral_coupling
+            p_na, p_cl, p_mg = (lateral_coupling * (a + b) / 2 for a, b in zip(profiles[left], profiles[right]))
+            resistances = (CLAUDIN_RESISTANCES.get(left), CLAUDIN_RESISTANCES.get(right))
+            resistance = None if None in resistances else sum(resistances) / 2 / lateral_coupling
             lateral.extend(
                 JunctionSpec(tj_compartment(row, col), tj_compartment(row, col + 1), p_na, p_cl, p_mg, resistance=resistance)
                 for row in rows
