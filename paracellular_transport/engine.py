@@ -27,7 +27,7 @@ from scipy.integrate import solve_ivp
 from scipy.linalg import lu_factor, lu_solve, null_space
 from scipy.optimize import root
 
-from .config import FLUX_MODELS, PHYSICAL_CONSTANTS, PhysicalConstants, Scenario, SimulationSettings
+from .config import FLUX_MODELS, PHYSICAL_CONSTANTS, CellBattery, PhysicalConstants, Scenario, SimulationSettings
 from .models import Compartment, Junctions
 from .physics import ghk_flux, ghk_flux_derivative, ion_valence, shared_voltage
 
@@ -313,7 +313,7 @@ def build_scenario(scenario: Scenario):
     return compartments, pathway_junctions
 
 
-def _prepare_network(pathway_junctions, pathway_resistances, fixed_compartments, flux_model="linear", ion_list=('Na', 'Cl', 'Mg')):
+def _prepare_network(pathway_junctions, pathway_resistances, fixed_compartments, flux_model="linear", ion_list=('Na', 'Cl', 'Mg'), cell_battery=None):
     """Set up the nodal analysis that gives every compartment one electrical potential.
 
     The junctions of all pathways form one electrical network whose nodes are the
@@ -378,6 +378,18 @@ def _prepare_network(pathway_junctions, pathway_resistances, fixed_compartments,
     pump that the clamp stands for drives current across the cells, between lumen
     and blood.
 
+    A ``config.CellBattery`` (``'ghk'`` only, instead of clamps) is the cells as one
+    more branch, from the ground (lumen) to the other fixed compartment (blood).
+    It has the form of a 'linear' junction, an EMF with a fixed conductance, so it
+    carries ``G_cell * (emf - V)`` from lumen to blood, ``V`` being the blood
+    potential. The charge balance of the blood side then includes that current::
+
+        A^T I(A phi) + a * G_cell * (emf - a . phi) = 0,      a = battery incidence row
+
+    The tj compartments are untouched, so their net charges are still conserved.
+    The battery current enters and leaves only the reservoirs, whose
+    concentrations are fixed, so it moves no tracked ions.
+
     Args:
         pathway_junctions: dict of pathway name -> list of ``Junctions``.
         pathway_resistances: dict of pathway name -> resistance, used for every
@@ -387,6 +399,8 @@ def _prepare_network(pathway_junctions, pathway_resistances, fixed_compartments,
             in the network is the ground.
         flux_model: ``'linear'`` or ``'ghk'`` (see ``config.Scenario``).
         ion_list: Ions to simulate (used by flux_model='ghk').
+        cell_battery: Optional ``config.CellBattery`` between the two fixed
+            compartments (flux_model='ghk' only).
 
     Returns:
         A dict with ``'entries'`` (list of (pathway name, ``Junctions``), in
@@ -397,7 +411,9 @@ def _prepare_network(pathway_junctions, pathway_resistances, fixed_compartments,
         'ghk' also ``'ions'``, ``'valences'``, ``'ghk_permeabilities'``
         (junction x ion, times the junction's mean compartment volume),
         ``'fixed_potentials'`` (volts, per node; only the entries in
-        ``'unknown'`` are solved for) and ``'unknown'``.
+        ``'unknown'`` are solved for), ``'unknown'`` and ``'battery'`` (``None``,
+        or a dict with the battery's ``'incidence'`` row, ``'emf'`` and
+        ``'conductance'``).
 
     Raises:
         ValueError: If ``flux_model`` is unknown; there are no junctions; the
@@ -405,7 +421,9 @@ def _prepare_network(pathway_junctions, pathway_resistances, fixed_compartments,
             and a junction has a voltage clamp (an ideal voltage source inside a
             loop would need modified nodal analysis); for 'linear', the network
             has loops and a junction has no resistance, or a non-positive one;
-            for 'ghk', only some junctions are clamped.
+            for 'ghk', only some junctions are clamped; a cell battery is given
+            with 'linear', together with voltage clamps, with a negative
+            conductance, or without two fixed compartments in the network.
     """
     if flux_model not in FLUX_MODELS:
         raise ValueError(f"flux_model must be one of {FLUX_MODELS}, got {flux_model!r}")
@@ -453,6 +471,17 @@ def _prepare_network(pathway_junctions, pathway_resistances, fixed_compartments,
         if clamped:
             raise ValueError(f"Voltage-clamped junctions are only supported in loop-free networks, got {clamped}")
 
+    reservoirs = [name for name in fixed_compartments if name in index]
+    if cell_battery is not None:
+        if flux_model != "ghk":
+            raise ValueError(f"A cell battery needs flux_model='ghk', got {flux_model!r}")
+        if clamped:
+            raise ValueError(f"A cell battery replaces the voltage clamps, so it cannot be combined with them; clamped: {clamped}")
+        if cell_battery.conductance < 0:
+            raise ValueError(f"The cell battery's conductance must be >= 0, got {cell_battery.conductance}")
+        if len(reservoirs) < 2:
+            raise ValueError(f"A cell battery connects two fixed compartments, but the network contains only {reservoirs}")
+
     ground = next((name for name in fixed_compartments if name in index), nodes[0])
     free = np.array([k for k, name in enumerate(nodes) if name != ground])
     incidence_free = incidence[:, free]
@@ -492,6 +521,13 @@ def _prepare_network(pathway_junctions, pathway_resistances, fixed_compartments,
     unknown = np.array([k for k in range(len(nodes)) if k not in known], dtype=int)
     fixed_potentials[unknown] = 0.0
 
+    battery = None
+    if cell_battery is not None:
+        # From the ground (lumen) to the last fixed compartment (blood), like a junction.
+        row = np.zeros(len(nodes))
+        row[index[ground]], row[index[reservoirs[-1]]] = -1.0, 1.0
+        battery = {'incidence': row, 'emf': float(cell_battery.emf), 'conductance': float(cell_battery.conductance)}
+
     network.update(
         ions=tuple(ion_list),
         valences=np.array([ion_valence(ion) for ion in ion_list], dtype=float),
@@ -503,6 +539,7 @@ def _prepare_network(pathway_junctions, pathway_resistances, fixed_compartments,
         ]),
         fixed_potentials=fixed_potentials,
         unknown=unknown,
+        battery=battery,
     )
     return network
 
@@ -538,6 +575,11 @@ def _charge_balanced_voltages(network, R, T, F, divalent, tol=1e-12, max_iterati
     Converged when the largest charge imbalance is below ``tol`` times the charge
     flux that the largest slope conductance carries per RT/F volts.
 
+    A cell battery (see ``_prepare_network``) is one more branch of the nodal
+    analysis, with its conductance as a constant slope conductance. Its node
+    (blood) gets ``tol`` times the battery's conductance as extra allowance, so a
+    very large battery conductance does not loosen the tj compartments' balance.
+
     Returns:
         A tuple ``(voltages, phi)``, as from ``_junction_voltages``.
 
@@ -552,29 +594,42 @@ def _charge_balanced_voltages(network, R, T, F, divalent, tol=1e-12, max_iterati
     ions, valences, permeabilities = network['ions'], network['valences'], network['ghk_permeabilities']
     conc_apical = np.array([[j.apical.concentrations[ion] for ion in ions] for _, j in entries])
     conc_basolateral = np.array([[j.basolateral.concentrations[ion] for ion in ions] for _, j in entries])
-    incidence_unknown = incidence[:, unknown]
+    battery = network['battery']
+    n_junctions = len(entries)
+    # Every branch of the nodal analysis: the junctions, then the battery (if any).
+    branches = incidence if battery is None else np.vstack([incidence, battery['incidence']])
+    incidence_unknown = branches[:, unknown]
+    battery_allowance = 0.0 if battery is None else np.abs(battery['incidence'][unknown]) * battery['conductance']
     thermal = R * T / F
 
     def charge_currents(voltages):
-        """Each junction's net charge flux (apical to basolateral) and slope conductance."""
-        args = (permeabilities, valences, conc_apical, conc_basolateral, voltages[:, None], R, T, F)
-        return ghk_flux(*args) @ valences, -(ghk_flux_derivative(*args) @ valences)
+        """Each branch's net charge flux (apical to basolateral) and slope conductance."""
+        args = (permeabilities, valences, conc_apical, conc_basolateral, voltages[:n_junctions, None], R, T, F)
+        currents, conductances = ghk_flux(*args) @ valences, -(ghk_flux_derivative(*args) @ valences)
+        if battery is None:
+            return currents, conductances
+        return (np.append(currents, battery['conductance'] * (battery['emf'] - voltages[-1])),
+                np.append(conductances, battery['conductance']))
 
     def nodal_solve(conductances, rhs):
         return np.linalg.solve(incidence_unknown.T @ (conductances[:, None] * incidence_unknown), rhs)
 
     emfs = np.array([j.calculate_potentials(R, T, F, divalent=divalent) for _, j in entries])
+    if battery is not None:
+        emfs = np.append(emfs, battery['emf'])
     _, conductances = charge_currents(emfs)
-    phi[unknown] = nodal_solve(conductances, incidence_unknown.T @ (conductances * (emfs - incidence @ phi)))
+    phi[unknown] = nodal_solve(conductances, incidence_unknown.T @ (conductances * (emfs - branches @ phi)))
 
     def imbalance(phi):
-        currents, conductances = charge_currents(incidence @ phi)
+        currents, conductances = charge_currents(branches @ phi)
         return incidence_unknown.T @ currents, conductances
 
     inflow, conductances = imbalance(phi)
     for _ in range(max_iterations):
-        worst = np.max(np.abs(inflow))
-        if worst <= tol * thermal * np.max(conductances):
+        # Charge flux each node may still be off by, per RT/F volts and per tol.
+        allowance = np.max(conductances[:n_junctions]) + battery_allowance
+        worst = np.max(np.abs(inflow) / allowance)
+        if worst <= tol * thermal:
             return incidence @ phi, phi
         step = nodal_solve(conductances, inflow)
         step *= min(1.0, 2 * thermal / np.max(np.abs(step)))
@@ -582,7 +637,7 @@ def _charge_balanced_voltages(network, R, T, F, divalent, tol=1e-12, max_iterati
             trial = phi.copy()
             trial[unknown] += step
             trial_inflow, trial_conductances = imbalance(trial)
-            if np.max(np.abs(trial_inflow)) < worst:
+            if np.max(np.abs(trial_inflow) / allowance) < worst:
                 break
             step /= 2
         phi, inflow, conductances = trial, trial_inflow, trial_conductances
@@ -727,6 +782,7 @@ def run_simulation(
     fixed_compartments=('A', 'D'),
     pathway_resistances=None,
     flux_model="linear",
+    cell_battery=None,
 ) -> SimulationResult:
     """Integrate the paracellular-transport ODE system over time and record its history.
 
@@ -765,6 +821,8 @@ def run_simulation(
             without their own ``resistance``; needed whenever the network has
             loops (e.g. 2 parallel pathways) and ``flux_model='linear'``.
         flux_model: ``'linear'`` or ``'ghk'`` (see ``config.Scenario``).
+        cell_battery: Optional ``config.CellBattery`` between the two fixed
+            compartments (flux_model='ghk' only; see ``_prepare_network``).
 
     Returns:
         A ``SimulationResult`` with the recorded histories.
@@ -774,7 +832,7 @@ def run_simulation(
             has loops and a resistance is missing.
         RuntimeError: If the ODE solver fails, or (for 'ghk') the potential solve.
     """
-    network = _prepare_network(pathway_junctions, pathway_resistances, fixed_compartments, flux_model, ion_list)
+    network = _prepare_network(pathway_junctions, pathway_resistances, fixed_compartments, flux_model, ion_list, cell_battery)
     R, F, T = constants.R, constants.F, settings.temperature
     free_vars = _free_variables(compartments, fixed_compartments, ion_list)
     rate = _rate_function(compartments, pathway_junctions, network, free_vars, R, T, F, ion_list, divalent, constants.Avogadro)
@@ -853,6 +911,7 @@ def run_scenario(scenario: Scenario) -> SimulationResult:
         fixed_compartments=scenario.fixed_compartments,
         pathway_resistances=pathway_resistances,
         flux_model=scenario.flux_model,
+        cell_battery=scenario.cell_battery,
     )
 
 
@@ -890,6 +949,7 @@ def find_steady_state(
     pathway_resistances=None,
     method="hybr",
     flux_model="linear",
+    cell_battery=None,
 ) -> SteadyStateResult:
     """Solve directly for the fixed point of the model (d(concentration)/dt = 0 for
     every non-fixed compartment/ion), and check that it is stable.
@@ -946,6 +1006,8 @@ def find_steady_state(
             loops (e.g. 2 parallel pathways) and ``flux_model='linear'``.
         method: ``scipy.optimize.root`` method.
         flux_model: ``'linear'`` or ``'ghk'`` (see ``config.Scenario``).
+        cell_battery: Optional ``config.CellBattery`` between the two fixed
+            compartments (flux_model='ghk' only; see ``_prepare_network``).
 
     Returns:
         A ``SteadyStateResult``.
@@ -953,7 +1015,7 @@ def find_steady_state(
     Raises:
         ValueError: Same conditions as ``run_simulation`` (invalid network).
     """
-    network = _prepare_network(pathway_junctions, pathway_resistances, fixed_compartments, flux_model, ion_list)
+    network = _prepare_network(pathway_junctions, pathway_resistances, fixed_compartments, flux_model, ion_list, cell_battery)
     R, F, T = constants.R, constants.F, settings.temperature
     free_vars = _free_variables(compartments, fixed_compartments, ion_list)
     rate = _rate_function(compartments, pathway_junctions, network, free_vars, R, T, F, ion_list, divalent, constants.Avogadro)
@@ -1048,7 +1110,132 @@ def steady_state_for_scenario(scenario: Scenario, method="hybr") -> SteadyStateR
         pathway_resistances=pathway_resistances,
         method=method,
         flux_model=scenario.flux_model,
+        cell_battery=scenario.cell_battery,
     )
+
+
+def _junction_electrics(scenario: Scenario):
+    """flux_model='ghk': the junction's electrical state at the steady state of ``scenario``.
+
+    The conductance is the slope conductance between the two reservoirs with the
+    tj compartments' concentrations held at their steady values, as in a fast
+    resistance measurement. It is the Schur complement of the nodal matrix
+    ``A^T diag(g) A`` with the lumen grounded and the tj compartments eliminated
+    (they carry no net current), ``g`` being the junctions' slope conductances.
+    A cell battery in ``scenario`` only sets the operating point; its own branch is
+    not part of the returned current or conductance.
+
+    Returns:
+        A tuple ``(voltage, current, conductance)``: the blood potential relative to
+        the lumen (volts, the sign convention of ``JunctionSpec.voltage_clamp``),
+        the net charge flux the junctions carry from lumen into blood, and their
+        conductance between lumen and blood (both in the units of the charge
+        balance in ``_charge_balanced_voltages``).
+
+    Raises:
+        ValueError: If ``scenario`` does not use flux_model='ghk'.
+    """
+    if scenario.flux_model != "ghk":
+        raise ValueError(f"The junction's conductance is only defined for flux_model='ghk', got {scenario.flux_model!r}")
+    compartments, pathway_junctions = build_scenario(scenario)
+    if any(name not in scenario.fixed_compartments for name in compartments):
+        # Leaves every compartment at its steady-state concentrations.
+        find_steady_state(
+            compartments, pathway_junctions, scenario.settings, ion_list=scenario.ion_list, divalent=scenario.divalent,
+            fixed_compartments=scenario.fixed_compartments, flux_model="ghk", cell_battery=scenario.cell_battery,
+        )
+    network = _prepare_network(pathway_junctions, None, scenario.fixed_compartments, "ghk", scenario.ion_list, scenario.cell_battery)
+    R, F, T = PHYSICAL_CONSTANTS.R, PHYSICAL_CONSTANTS.F, scenario.settings.temperature
+    voltages, phi = _charge_balanced_voltages(network, R, T, F, scenario.divalent)
+
+    ions = network['ions']
+    conc_apical = np.array([[j.apical.concentrations[ion] for ion in ions] for _, j in network['entries']])
+    conc_basolateral = np.array([[j.basolateral.concentrations[ion] for ion in ions] for _, j in network['entries']])
+    args = (network['ghk_permeabilities'], network['valences'], conc_apical, conc_basolateral, voltages[:, None], R, T, F)
+    currents = ghk_flux(*args) @ network['valences']
+    conductances = -(ghk_flux_derivative(*args) @ network['valences'])
+
+    nodes, incidence = network['nodes'], network['incidence']
+    blood = nodes.index([name for name in scenario.fixed_compartments if name in nodes][-1])
+    inner = [k for k, name in enumerate(nodes) if name not in scenario.fixed_compartments]
+    nodal = incidence.T @ (conductances[:, None] * incidence)
+    conductance = nodal[blood, blood]
+    if inner:
+        conductance -= nodal[blood, inner] @ np.linalg.solve(nodal[np.ix_(inner, inner)], nodal[inner, blood])
+    return float(phi[blood] - phi[nodes.index(network['ground'])]), float(incidence[:, blood] @ currents), float(conductance)
+
+
+def transepithelial_conductance(scenario: Scenario) -> float:
+    """The junction's electrical conductance between lumen and blood at the steady
+    state of ``scenario`` (flux_model='ghk').
+
+    Under 'ghk' a junction has no fixed resistance: its conductance follows from
+    its permeabilities and the concentrations on both sides. This is the slope
+    conductance with the tj compartments' concentrations held at their steady
+    values (see ``_junction_electrics``); a cell battery's own branch is not
+    included. The units are those of ``CellBattery.conductance``, so the value is
+    only meaningful as a reference, e.g. ``RHO_CELL * transepithelial_conductance(...)``.
+
+    Args:
+        scenario: The scenario, with flux_model='ghk'.
+
+    Returns:
+        The conductance.
+
+    Raises:
+        ValueError: If ``scenario`` does not use flux_model='ghk'.
+    """
+    return _junction_electrics(scenario)[2]
+
+
+def calibrate_cell_battery(reference: Scenario, rho: float, voltage: float) -> CellBattery:
+    """The cell battery whose conductance is ``rho`` times the junction conductance
+    of ``reference``, and whose EMF makes ``reference`` settle at ``voltage``.
+
+    ``rho = G_cell / G_junction`` is the measured share of the cells in the
+    transepithelial conductance (``config.RHO_CELL``: 0.43, Greger 1985), and
+    ``voltage`` the measured TEP (``config.V_CLAMP_STATE1``: 9 mV lumen-positive).
+    Both were measured on tubules with Ringer-type solution on both sides, so the
+    natural reference is ``config.TAL_STATE1_SYMMETRIC``.
+
+    With the battery, the steady state needs the junction's charge flux ``I`` into
+    blood and the battery's ``G_cell * (emf - V)`` to cancel (the "circular
+    current" through cells and junction, Frömter 1984). At ``V = voltage`` the
+    junction is in the steady state that a clamp at ``voltage`` gives, so::
+
+        emf = voltage - I(voltage) / G_cell
+
+    For a junction without a diffusion potential of its own (identical solutions,
+    so ``I = -G_junction * V``) this is the voltage divider
+    ``emf = voltage * (1 + rho) / rho``.
+
+    Args:
+        reference: A single chain (one pathway) under flux_model='ghk', without
+            voltage clamps and without a cell battery.
+        rho: ``G_cell / G_junction``, > 0.
+        voltage: The TEP the battery should give ``reference`` (volts, in the sign
+            convention of ``JunctionSpec.voltage_clamp``: negative = lumen-positive).
+
+    Returns:
+        The ``CellBattery``.
+
+    Raises:
+        ValueError: If ``rho <= 0``, or ``reference`` is not such a chain.
+    """
+    if rho <= 0:
+        raise ValueError(f"rho must be > 0, got {rho}")
+    if reference.flux_model != "ghk" or reference.cell_battery is not None or len(reference.pathways) != 1:
+        raise ValueError("The reference must be a single chain (one pathway) under flux_model='ghk', without a cell battery")
+    pathway = reference.pathways[0]
+    if any(j.voltage_clamp is not None for j in pathway.junctions):
+        raise ValueError("The reference must not be voltage-clamped")
+    conductance = rho * transepithelial_conductance(reference)
+    # Under 'ghk' the clamps of a chain together fix the TEP, so split it evenly.
+    clamp = voltage / len(pathway.junctions)
+    clamped = dataclasses.replace(reference, pathways=(dataclasses.replace(
+        pathway, junctions=tuple(dataclasses.replace(j, voltage_clamp=clamp) for j in pathway.junctions)),))
+    _, current, _ = _junction_electrics(clamped)
+    return CellBattery(emf=voltage - current / conductance, conductance=conductance)
 
 
 def steady_state_gap(result: SimulationResult, steady: SteadyStateResult, fixed_compartments):
