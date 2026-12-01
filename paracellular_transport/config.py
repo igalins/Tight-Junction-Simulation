@@ -7,6 +7,7 @@ concrete data for the Thick Ascending Limb (TAL). A future nephron segment
 ``Scenario`` instances here, reusing the same schema and the same
 ``engine.run_simulation`` loop.
 """
+import dataclasses
 import string
 from dataclasses import dataclass
 from scipy.constants import Avogadro, gas_constant, physical_constants
@@ -116,6 +117,33 @@ FLUX_MODELS = ('linear', 'ghk')
 
 
 @dataclass(frozen=True)
+class CellBattery:
+    """The cells as one electrical branch between the two reservoirs, parallel to
+    the junction: an EMF ``emf`` with a fixed conductance ``conductance``.
+
+    Transcellular transport (NKCC2, apical K+ recycling, basolateral Cl- exit)
+    makes the lumen positive and drives a current that loops through the cells and
+    back through the junction, even in open circuit (Greger 1985; Frömter 1984
+    calls it the "circular current"). With ``V`` the blood potential relative to
+    the lumen, the branch carries ``conductance * (emf - V)`` from lumen to blood.
+    ``conductance = 0`` is the open circuit; a very large one holds ``V`` at
+    ``emf``, like a voltage clamp. Only used with ``Scenario.flux_model='ghk'``
+    (see ``engine._prepare_network``).
+
+    Attributes:
+        emf: The cells' EMF (volts), in the sign convention of
+            ``JunctionSpec.voltage_clamp``: blood relative to lumen, so negative
+            = lumen-positive (e.g. -0.030 is 30 mV lumen-positive).
+        conductance: The cells' conductance, in the units of
+            ``engine.transepithelial_conductance``. Only meaningful relative to
+            the junction's conductance (see ``RHO_CELL`` and
+            ``engine.calibrate_cell_battery``).
+    """
+    emf: float
+    conductance: float
+
+
+@dataclass(frozen=True)
 class Scenario:
     """A complete, ready-to-run simulation setup.
 
@@ -139,6 +167,10 @@ class Scenario:
               potentials chosen so that the ion fluxes carry no net charge into
               any compartment. No resistances are used, and voltage clamps act
               transepithelially.
+        cell_battery: Optional ``CellBattery`` between the two fixed
+            compartments (``'ghk'`` only, not together with voltage clamps).
+            ``None`` (default): no cells, so the junction alone sets the
+            transepithelial potential.
     """
     name: str
     settings: SimulationSettings
@@ -148,6 +180,7 @@ class Scenario:
     ion_list: tuple[str, ...] = ('Na', 'Cl', 'Mg')
     divalent: bool = True
     flux_model: str = 'linear'
+    cell_battery: CellBattery | None = None
 
 
 # ============================================================================
@@ -190,6 +223,28 @@ CLAUDIN_RESISTANCES = {
 
 # ---- Voltage clamp (State 1 only) ----
 V_CLAMP_STATE1 = -0.009  # V; represents the 5-13 mV lumen-positive potential, split evenly across the chain's junctions
+# The measured TEP of isolated TAL segments (+3 to +10 mV, Greger 1985, Physiol Rev
+# 65) comes from tubules with Ringer-type solution on both sides, so V_CLAMP_STATE1
+# is also the target to which the cell battery is calibrated on the symmetric
+# junction TAL_STATE1_SYMMETRIC (see engine.calibrate_cell_battery).
+
+# ---- Cell battery (transcellular pathway, see CellBattery) ----
+# rho = G_cell / G_junction. The paracellular shunt carries 70 % of the
+# transepithelial conductance of TAL segments in symmetric Ringer (Greger 1985,
+# Physiol Rev 65, p. 765), so rho = 0.3 / 0.7.
+RHO_CELL = 0.43
+# Plausible range of rho, for sweeps:
+# - Lower end: furosemide raises the transepithelial resistance of rabbit cTAL by
+#   27 % (Koeppen, Biagi & Giebisch 1983, Annu Rev Physiol 45). If that is the cell
+#   path closing, the cells carry at least 1 - 1/1.27 = 21 % of the conductance:
+#   rho >= 0.21 / 0.79 = 0.27.
+# - Upper end: rabbit TAL, total conductance 46.5 mS/cm2 and tight-junction
+#   conductance 21 mS/cm2 (both as quoted by Weinstein & Krahn 2010, Am J Physiol
+#   Renal 298), so rho = (46.5 - 21) / 21 = 1.2. Assumption: the two values come
+#   from different studies.
+# Cross-check, not used: Weinstein & Krahn's membrane conductances (apical 12,
+# basolateral ~24, junction 21 mS/cm2) give G_cell = 8 mS/cm2 in series, rho = 0.38.
+RHO_CELL_RANGE = (0.27, 1.2)
 
 
 # ---- Generic compartment-chain builders ----
@@ -238,6 +293,52 @@ def _averaged_profile(profiles):
     return tuple(a + b for a, b in zip(profiles['10b'], profiles['16_19']))
 
 
+def cldn14_regulated_profiles(s, coupling=0.0, p_14_19=None, profiles=CLAUDIN_PROFILES) -> dict:
+    """Permeability profiles after Cldn14 has replaced a fraction ``s`` of Cldn16.
+
+    Cldn14 takes the place of Cldn16 in the Cldn19 copolymer (Van der Veen et al.
+    2025), so a Cldn16/19 strand turns gradually into a Cldn14/19 strand. The
+    replaced and the remaining parts lie side by side, so permeabilities mix
+    linearly, per ion::
+
+        P_16/19(s) = (1 - s) * P_16/19 + s * P_14/19
+        P_10b(s)   = (1 - coupling * s) * P_10b
+
+    ``coupling`` (lambda) is hypothetical: how much Cldn14 would also close
+    Cldn10b if both claudins shared one strand. 0 is the TAL mosaic, where
+    Cldn10b junctions hold no Cldn16/19 (Milatz et al. 2017) and stay untouched;
+    1 means the two cannot be regulated independently.
+
+    Pass the result as ``profiles`` to any TAL builder. With ``flux_model='ghk'``
+    the strand conductance follows from these permeabilities, so no resistance
+    needs adjusting. With ``'linear'`` the fixed resistances would have to become
+    ``R / ((1 - s) + s * g)``, ``g`` being the Cldn14/19 : Cldn16/19 conductance ratio.
+
+    Args:
+        s: Fraction of Cldn16 replaced by Cldn14, 0 to 1.
+        coupling: lambda, 0 to 1.
+        p_14_19: Profile (p_na, p_cl, p_mg) of a Cldn14/19 strand. Default: the
+            Cldn19 profile, an upper bound (Cldn14 is a barrier, and Cldn19's
+            values are probably overestimated). ``(0, 0, 0)`` is the lower bound;
+            a strand with all three permeabilities at 0 cannot be simulated.
+        profiles: Permeability profile per claudin key (default ``CLAUDIN_PROFILES``).
+
+    Returns:
+        A copy of ``profiles`` with ``'10b'`` and ``'16_19'`` replaced.
+    """
+    if not 0 <= s <= 1:
+        raise ValueError(f"s must be between 0 and 1, got {s}")
+    if not 0 <= coupling <= 1:
+        raise ValueError(f"coupling must be between 0 and 1, got {coupling}")
+    if p_14_19 is None:
+        p_14_19 = profiles['19']
+    return {
+        **profiles,
+        '10b': tuple((1 - coupling * s) * p for p in profiles['10b']),
+        '16_19': tuple((1 - s) * a + s * b for a, b in zip(profiles['16_19'], p_14_19)),
+    }
+
+
 # Every TAL builder takes ``profiles``, a dict like ``CLAUDIN_PROFILES`` (its
 # default), so the same scenarios can be built with other permeabilities.
 
@@ -256,6 +357,48 @@ def _tal_state1(n_strands=3, profiles=CLAUDIN_PROFILES) -> Scenario:
         pathways=(pathway,),
         fixed_compartments=(names[0], names[-1]),
     )
+
+
+def _tal_state1_symmetric(n_strands=3, profiles=CLAUDIN_PROFILES) -> Scenario:
+    """The State 1 junction (Cldn10b only) with plasma-like solution on both sides,
+    under ``'ghk'`` and without a clamp.
+
+    The conditions under which the TAL's TEP and conductances were measured
+    (isolated tubules with Ringer-type solution on both sides, Greger 1985), so it
+    is the reference for calibrating the cell battery (see
+    ``engine.calibrate_cell_battery``). With identical solutions everywhere the
+    junction has no diffusion potential of its own: it is a plain conductor.
+    """
+    names = _chain_compartment_names(n_strands)
+    return Scenario(
+        name=f"TAL State 1 junction, symmetric plasma-like solutions, {n_strands} strands",
+        settings=TAL_SETTINGS,
+        compartments=tuple(_plasma_like_compartment(name) for name in names),
+        pathways=(Pathway(name="10b", junctions=_chain_junctions(n_strands, *profiles['10b'])),),
+        fixed_compartments=(names[0], names[-1]),
+        flux_model='ghk',
+    )
+
+
+def with_cell_battery(scenario: Scenario, battery: CellBattery | None) -> Scenario:
+    """A copy of ``scenario`` with the cells as ``battery`` (see ``CellBattery``).
+
+    The battery replaces any voltage clamp (a clamp stands for the same cells, held
+    at a fixed TEP), so every junction's ``voltage_clamp`` is removed, and the
+    copy uses ``flux_model='ghk'``, the only flux model with a battery.
+
+    Args:
+        scenario: The scenario to copy.
+        battery: The cell battery, or ``None`` for open circuit.
+
+    Returns:
+        A new ``Scenario``.
+    """
+    pathways = tuple(
+        dataclasses.replace(p, junctions=tuple(dataclasses.replace(j, voltage_clamp=None) for j in p.junctions))
+        for p in scenario.pathways
+    )
+    return dataclasses.replace(scenario, pathways=pathways, flux_model='ghk', cell_battery=battery)
 
 
 def _tal_state2_parallel(n_strands=3, profiles=CLAUDIN_PROFILES) -> Scenario:
@@ -425,6 +568,7 @@ def tal_state2_network(column_claudins, n_strands=3, lateral_coupling=1.0, profi
 
 
 TAL_STATE1 = _tal_state1()
+TAL_STATE1_SYMMETRIC = _tal_state1_symmetric()
 TAL_STATE2_PARALLEL = _tal_state2_parallel()
 TAL_STATE2_AVG = _tal_state2_avg()
 
